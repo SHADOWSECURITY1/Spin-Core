@@ -46,6 +46,7 @@ const TOOLS = [
         amount: { type: "string", pattern: "^\\d+(\\.\\d+)?$", description: 'The exact total to pay, as a decimal string, e.g. "12.50".' },
         currency: { type: "string", pattern: "^[A-Za-z]{3}$", description: 'ISO 4217 code, e.g. "USD".' },
         channel: { type: "string", enum: ["CNP", "CP"], description: "CNP for online, CP for in person. Omit if unsure." },
+        orderRef: { type: "string", pattern: "^[\\x21-\\x7e]{1,128}$", description: "The merchant's order number shown at checkout, if you can see it. The card number then works only for that order." },
       },
       required: ["merchantId", "amount", "currency"],
       additionalProperties: false,
@@ -106,8 +107,40 @@ const text = (t: string, structured?: unknown, isError = false) => ({
 
 const str = (v: unknown) => (typeof v === "string" ? v : undefined);
 
+/** A card number handed to the platform's own checkout code instead of the model. */
+export interface CardForCheckout {
+  /** What the model sees instead of the number; the checkout code looks the card up by it. */
+  handle: string;
+  pan: string;
+  expiresAt: string;
+  envelopeId: string;
+}
+
+export interface SpinMcpOptions {
+  /**
+   * Keep card numbers out of the model's context (red-team pass 6). When set,
+   * tool results show only the last 4 digits and a handle, and the full
+   * number goes to this function, for the platform's checkout code (for
+   * example the browser automation filling the payment form). Then the number
+   * never reaches the model, its provider, transcripts or logs.
+   */
+  cardSink?: (card: CardForCheckout) => void | Promise<void>;
+}
+
 /** Handles one JSON-RPC message. Returns the response, or null for notifications. */
-export function createSpinMcpHandler(agent: SpinAgent) {
+export function createSpinMcpHandler(agent: SpinAgent, opts: SpinMcpOptions = {}) {
+  let handles = 0;
+  /** The card number as the model should see it: the whole number, or with a sink, only its last 4 digits and a handle. */
+  async function showCard(pan: string, expiresAt: string, envelopeId: string): Promise<{ text: string; fields: Record<string, string> }> {
+    if (!opts.cardSink) return { text: `Card number ${pan}.`, fields: { pan } };
+    const handle = `card_${++handles}_${envelopeId.slice(-6)}`;
+    await opts.cardSink({ handle, pan, expiresAt, envelopeId });
+    return {
+      text: `Card ending ${pan.slice(-4)} is ready for checkout (handle ${handle}); the checkout tool fills it in, so you never see the full number.`,
+      fields: { cardHandle: handle, last4: pan.slice(-4) },
+    };
+  }
+
   async function callTool(name: string, args: Record<string, unknown>) {
     switch (name) {
       case "spin_rules": {
@@ -131,12 +164,14 @@ export function createSpinMcpHandler(agent: SpinAgent) {
         }
         const amount = toMinorUnits(amountText, currency);
         if (amount === null || amount <= 0) return text(`"${amountText}" isn't a valid ${currency} amount.`, undefined, true);
-        const r = await agent.buy({ merchantId, amount, currency, channel });
+        const orderRef = str(args.orderRef);
+        const r = await agent.buy({ merchantId, amount, currency, channel, ...(orderRef ? { orderRef } : {}) });
         if (!r.ok) return text(`SPIN refused (${r.code}): ${r.message}`, { ok: false, code: r.code }, true);
+        const card = await showCard(r.pan, r.expiresAt, r.envelopeId);
         return text(
-          `Card number ${r.pan}. It works once, at ${merchantId}, for exactly ${fromMinorUnits(amount, currency)} ${currency}, until ${r.expiresAt}. ` +
-            `Purchase id: ${r.envelopeId}.`,
-          { ok: true, envelopeId: r.envelopeId, pan: r.pan, expiresAt: r.expiresAt, merchantId, amount: fromMinorUnits(amount, currency), currency },
+          `${card.text} It works once, at ${merchantId}, for exactly ${fromMinorUnits(amount, currency)} ${currency}` +
+            `${orderRef ? `, for order ${orderRef}` : ""}, until ${r.expiresAt}. Purchase id: ${r.envelopeId}.`,
+          { ok: true, envelopeId: r.envelopeId, ...card.fields, expiresAt: r.expiresAt, merchantId, amount: fromMinorUnits(amount, currency), currency },
         );
       }
       case "spin_request_approval": {
@@ -164,10 +199,12 @@ export function createSpinMcpHandler(agent: SpinAgent) {
         switch (r.status) {
           case "pending":
             return text(`Still waiting for the person (until ${r.expiresAt}).`, r);
-          case "approved":
-            return text(`Approved. Card number ${r.pan}. It works once, for exactly the approved merchant and amount, until ${r.expiresAt}. Purchase id: ${r.envelopeId}.`, {
-              status: "approved", envelopeId: r.envelopeId, pan: r.pan, expiresAt: r.expiresAt,
+          case "approved": {
+            const card = await showCard(r.pan, r.expiresAt, r.envelopeId);
+            return text(`Approved. ${card.text} It works once, for exactly the approved merchant and amount, until ${r.expiresAt}. Purchase id: ${r.envelopeId}.`, {
+              status: "approved", envelopeId: r.envelopeId, ...card.fields, expiresAt: r.expiresAt,
             });
+          }
           case "declined":
             return text("The person declined. Don't buy it, and don't ask again.", r);
           case "expired":

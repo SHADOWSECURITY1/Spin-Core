@@ -101,6 +101,12 @@ export interface Purchase {
   amount: number;
   currency: string;
   channel?: "CNP" | "CP" | null;
+  /**
+   * The merchant's order number, when the agent can see it at checkout. The
+   * card number then works only for that order, so a copy taken from the
+   * checkout page or the agent's logs can't be used on another order there.
+   */
+  orderRef?: string;
 }
 
 export type BuyResult =
@@ -126,6 +132,13 @@ export interface SpinAgentOptions {
   signer: AgentSigner;
   /** Always buy under this rule. Otherwise the agent picks the first active rule that fits each purchase. */
   mandateId?: string;
+  /**
+   * Accept an account-wide API key. Default false: the agent refuses to run
+   * unless its key is an agent key scoped to this one customer (create one
+   * with POST /payers/{payerId}/agent-keys), so a hijacked agent runtime
+   * can't reach the account's other customers. Red-team pass 6.
+   */
+  allowAccountKey?: boolean;
   fetch?: typeof fetch;
   now?: () => Date;
 }
@@ -153,6 +166,7 @@ export class SpinAgent {
   private readonly collectTokens = new Map<string, string>();
   private readonly fetch: typeof fetch;
   private readonly now: () => Date;
+  private keyCheck: Promise<void> | null = null;
 
   constructor(private readonly opts: SpinAgentOptions) {
     this.base = opts.baseUrl.replace(/\/+$/, "");
@@ -160,7 +174,36 @@ export class SpinAgent {
     this.now = opts.now ?? (() => new Date());
   }
 
+  /** Once: is this an agent key for this customer? Throws SpinAgentError if not (unless allowAccountKey). */
+  checkKey(): Promise<void> {
+    this.keyCheck ??= (async () => {
+      const { status, json } = await this.request("GET", "/key");
+      if (status === 200 && json?.scope === "agent") {
+        if (json.payerId !== this.opts.payerId) {
+          throw new SpinAgentError("agent_key_mismatch", "This agent key belongs to a different customer.");
+        }
+        return;
+      }
+      if (this.opts.allowAccountKey) return;
+      if (status === 200 && json?.scope === "account") {
+        throw new SpinAgentError("account_key_refused", "This is an account-wide API key. Give the agent a key scoped to this customer (POST /payers/{payerId}/agent-keys), or set allowAccountKey.");
+      }
+      // A rejected key says why (invalid_api_key, ip_not_allowed, ...).
+      if (status !== 200 && json?.error?.code) throw new SpinAgentError(json.error.code, json.error.message ?? `SPIN returned ${status}`);
+      throw new SpinAgentError("key_scope_unknown", `Couldn't confirm the API key's scope (SPIN returned ${status}).`);
+    })().catch((e) => {
+      this.keyCheck = null; // try again next time
+      throw e;
+    });
+    return this.keyCheck;
+  }
+
   private async call(method: string, path: string, body?: unknown): Promise<{ status: number; json: any }> {
+    await this.checkKey();
+    return this.request(method, path, body);
+  }
+
+  private async request(method: string, path: string, body?: unknown): Promise<{ status: number; json: any }> {
     const res = await this.fetch(this.base + path, {
       method,
       headers: { authorization: `Bearer ${this.opts.apiKey}`, ...(body === undefined ? {} : { "content-type": "application/json" }) },
@@ -233,6 +276,7 @@ export class SpinAgent {
       currency,
       channel,
       mandateId: rule.mandateId,
+      ...(p.orderRef !== undefined ? { orderRef: p.orderRef } : {}),
       now: this.now(),
     });
     const signature = toBase64Url(await this.opts.signer.sign(intentChallenge(intent)));
@@ -241,6 +285,7 @@ export class SpinAgent {
       amount: p.amount,
       currency,
       ...(channel ? { channel } : {}),
+      ...(p.orderRef !== undefined ? { orderRef: p.orderRef } : {}),
       signedIntent: { intent, keyId: this.opts.signer.keyId, signature },
     });
     if (status === 201 && typeof json?.presentation?.pan === "string") {
