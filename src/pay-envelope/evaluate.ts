@@ -53,6 +53,13 @@ export function planResolution<U, K>(
   if (txn.merchantId !== envelope.merchantId) {
     return { action: "decline", reason: "CONTEXT_MISMATCH", write: "flag" };
   }
+  // Bound to one order: a different order at the same merchant is declined
+  // and reported, but doesn't burn the number. It's what a skimmed number
+  // raced at the real merchant looks like, and burning would let the thief
+  // destroy the customer's own order too.
+  if (envelope.orderRef && txn.orderRef !== envelope.orderRef) {
+    return { action: "decline", reason: "CONTEXT_MISMATCH", write: "flag" };
+  }
   // The right merchant with the wrong currency, channel or amount: the number
   // is being misused where it does work, so it never works again.
   if (txn.currency !== envelope.currency) {

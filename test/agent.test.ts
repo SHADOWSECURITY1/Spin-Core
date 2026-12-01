@@ -269,3 +269,46 @@ test("approval kit: approving an agent's key produces exactly what the server ch
   await assert.rejects(approveAgentEnrollment({ enrollment: e, agentName: "x", keyId: "agent-1", confirm: async () => true, sign: async () => new Uint8Array() }));
   await assert.rejects(approveAgentEnrollment({ enrollment: { ...e, newKey: { ...e.newKey, role: undefined as never } }, agentName: "x", keyId: "phone", confirm: async () => true, sign: async () => new Uint8Array() }));
 });
+
+test("red-team pass 5: a hacked agent platform can't spend every customer's mandate at once", async () => {
+  const payerKeys = new MemoryPayerKeyStore();
+  const mandates = new MemoryMandateStore();
+  // The integrator's agents together may spend $50 a day, whatever each customer's mandate allows.
+  const service = new PayEnvelopeService({ store: new MemoryPayEnvelopeStore(), secrets, payerKeys, mandates, agentDailyCapPerIntegrator: 5_000 });
+  const integrator = { userId: "agent-platform", payKeyId: "k" };
+  const customers = ["alice", "bob", "carol", "dan", "erin", "frank", "gina", "hal"].map((id) => {
+    const person = phone(id);
+    const bot = agent(id);
+    payerKeys.add(person.key);
+    payerKeys.add(bot.key);
+    const mandate: Mandate = {
+      v: 1, payerId: id, agentKeyId: "agent-1", merchants: ["coffee-co"], currency: "USD", maxPerPurchase: 2_000, maxPerDay: 5_000, channel: "CNP",
+      expiresAt: new Date(Date.now() + 86_400_000).toISOString(), nonce: `mandate-${randomBytes(8).toString("hex")}`,
+    };
+    mandates.add({ mandate, keyId: "phone", signature: person.signBytes(mandateChallenge(mandate)) });
+    return { id, bot, mandate };
+  });
+  const buy = (c: (typeof customers)[number], amount = 1_000) => {
+    const si = c.bot.buy(newIntent({ payerId: c.id, merchantId: "coffee-co", amount, currency: "USD", channel: "CNP", mandateId: c.mandate.nonce }));
+    return service.create({ merchantId: "coffee-co", amount, currency: "USD", channel: "CNP" }, integrator, { signedIntent: si, requireCustomerSignature: true });
+  };
+  // The attacker drives every customer's agent: each mandate alone would allow $50 today ($400 in all).
+  let made = 0;
+  for (const c of customers) {
+    for (let i = 0; i < 5; i++) {
+      try {
+        await buy(c);
+        made++;
+      } catch (e) {
+        assert.ok(e instanceof PayEnvelopeIntentError && (e.code === "integrator_agent_limit" || e.code === "mandate_limit"), String(e));
+      }
+    }
+  }
+  assert.equal(made, 5, "$50 in total, not $400");
+  // A refused purchase doesn't use up the customer's own mandate.
+  assert.equal(mandates.spend.filter((x) => x.mandateId === customers[7]!.mandate.nonce).length, 0);
+  // Another integrator's cap is separate.
+  const other = customers[7]!;
+  const si = other.bot.buy(newIntent({ payerId: other.id, merchantId: "coffee-co", amount: 1_000, currency: "USD", channel: "CNP", mandateId: other.mandate.nonce }));
+  await service.create({ merchantId: "coffee-co", amount: 1_000, currency: "USD", channel: "CNP" }, { userId: "other-platform", payKeyId: "k2" }, { signedIntent: si, requireCustomerSignature: true });
+});

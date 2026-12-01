@@ -17,6 +17,7 @@ import {
 export {
   canonicalIntent,
   isWellFormedIntent,
+  isOrderRef,
   minorUnitDigits,
   toMinorUnits,
   fromMinorUnits,
@@ -101,6 +102,14 @@ export interface WebAuthnPolicy {
   rpId: string;
   /** Exact origins the assertion may come from, e.g. ["https://pay.example.com"]. */
   origins: string[];
+  /**
+   * Refuse passkeys that can be copied to other devices (synced through
+   * iCloud Keychain, Google Password Manager and the like: the "backup
+   * eligible" flag). Whoever takes over that cloud account gets the passkey
+   * too, so roles that grant access, not just use it, should require a
+   * passkey that lives on one device or a hardware security key.
+   */
+  deviceBoundOnly?: boolean;
 }
 
 export type IntentRejection =
@@ -116,7 +125,9 @@ export type IntentRejection =
   /** The purchase is outside the mandate: merchant, amount, currency or channel. */
   | "mandate_mismatch"
   /** The purchase would exceed the mandate's 24-hour cap. */
-  | "mandate_limit";
+  | "mandate_limit"
+  /** All AI-agent purchases through this integrator would exceed its 24-hour cap. */
+  | "integrator_agent_limit";
 
 export class PayEnvelopeIntentError extends Error {
   constructor(
@@ -196,6 +207,8 @@ function verifyWebAuthn(
   const userPresent = (flags & 0x01) !== 0;
   const userVerified = (flags & 0x04) !== 0; // biometric or PIN, not just a tap
   if (!userPresent || !userVerified) return false;
+  const backupEligible = (flags & 0x08) !== 0; // can sync to other devices
+  if (policy.deviceBoundOnly && backupEligible) return false;
 
   const clientDataHash = createHash("sha256").update(clientDataBytes).digest();
   const signed = new Uint8Array(authData.length + clientDataHash.length);

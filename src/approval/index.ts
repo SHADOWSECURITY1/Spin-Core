@@ -124,6 +124,7 @@ export function describeIntent(intent: CustomerIntent, payee: PayeeProfile, loca
   }
   if (intent.channel === "CNP") details.push("Online payment");
   if (intent.channel === "CP") details.push("In-person payment");
+  if (intent.orderRef !== undefined) details.push(`Order ${intent.orderRef}`);
   if (payee.firstTime) warnings.push(`You haven't paid ${payee.name} before. Make sure you meant to.`);
   if (!payee.verified) warnings.push(`SPIN hasn't verified ${payee.name}. Only approve if you know them.`);
   return { title: `Pay ${formatAmount(intent.amount, intent.currency, locale)} to ${payee.name}`, details, warnings };
@@ -142,6 +143,8 @@ export function newIntent(p: {
   ttlSeconds?: number;
   now?: Date;
   mandateId?: string;
+  /** The merchant's order this approval is for: the card number then works only for that order. */
+  orderRef?: string;
 }): CustomerIntent {
   const nonce = new Uint8Array(16);
   globalThis.crypto.getRandomValues(nonce);
@@ -156,6 +159,7 @@ export function newIntent(p: {
     expiresAt: new Date(now.getTime() + (p.ttlSeconds ?? 300) * 1000).toISOString(),
     nonce: toBase64Url(nonce),
     ...(p.mandateId !== undefined ? { mandateId: p.mandateId } : {}),
+    ...(p.orderRef !== undefined ? { orderRef: p.orderRef } : {}),
   };
 }
 

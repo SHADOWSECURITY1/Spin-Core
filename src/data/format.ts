@@ -8,6 +8,9 @@
 import { gcm } from "@noble/ciphers/aes.js";
 import { randomBytes } from "@noble/ciphers/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
+import { hmac } from "@noble/hashes/hmac.js";
+import { hkdf } from "@noble/hashes/hkdf.js";
+import { x25519 } from "@noble/curves/ed25519.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -46,7 +49,16 @@ export interface SealedRecord {
   iv: string;
   /** base64url: AES-256-GCM(recordKey, plaintext), tag included. */
   ciphertext: string;
+  /**
+   * The plaintext was padded to a multiple of PAD_BLOCK bytes before
+   * encryption, so the ciphertext's length doesn't reveal the record's size.
+   * Set on everything sealed since 0.17; absent on older records.
+   */
+  padded?: true;
 }
+
+/** Records are padded to a multiple of this many bytes. */
+export const PAD_BLOCK = 256;
 
 export const MAX_ID_LENGTH = 200;
 
@@ -55,8 +67,24 @@ function isId(x: unknown): x is string {
 }
 
 /** Additional data bound into a record's ciphertext. */
-export function recordAad(collection: string, recordId: string): Uint8Array {
-  return enc.encode(JSON.stringify(["spin/data-record/v1", collection, recordId]));
+export function recordAad(collection: string, recordId: string, padded = false): Uint8Array {
+  // Padded records use their own label, so flipping the flag makes the record fail to open.
+  return enc.encode(JSON.stringify([padded ? "spin/data-record/v2-padded" : "spin/data-record/v1", collection, recordId]));
+}
+
+function pad(data: Uint8Array): Uint8Array {
+  const total = Math.ceil((data.length + 4) / PAD_BLOCK) * PAD_BLOCK;
+  const out = new Uint8Array(total);
+  new DataView(out.buffer).setUint32(0, data.length);
+  out.set(data, 4);
+  return out;
+}
+
+function unpad(data: Uint8Array): Uint8Array {
+  if (data.length < 4) throw new Error("short");
+  const n = new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(0);
+  if (n > data.length - 4) throw new Error("bad padding");
+  return data.slice(4, 4 + n);
 }
 
 /** Additional data bound into a record key's wrapping: the key unwraps only for this record. */
@@ -74,7 +102,8 @@ export function isWellFormedSealedRecord(r: unknown): r is SealedRecord {
     isId(x.kekId) &&
     typeof x.wrappedKey === "string" &&
     typeof x.iv === "string" &&
-    typeof x.ciphertext === "string"
+    typeof x.ciphertext === "string" &&
+    (x.padded === undefined || x.padded === true)
   );
 }
 
@@ -82,9 +111,9 @@ export function isWellFormedSealedRecord(r: unknown): r is SealedRecord {
 export function encryptRecord(collection: string, recordId: string, plaintext: Uint8Array | string) {
   const key = randomBytes(32);
   const iv = randomBytes(12);
-  const data = typeof plaintext === "string" ? enc.encode(plaintext) : plaintext;
-  const ciphertext = gcm(key, iv, recordAad(collection, recordId)).encrypt(data);
-  return { key, iv: b64u.encode(iv), ciphertext: b64u.encode(ciphertext) };
+  const data = pad(typeof plaintext === "string" ? enc.encode(plaintext) : plaintext);
+  const ciphertext = gcm(key, iv, recordAad(collection, recordId, true)).encrypt(data);
+  return { key, iv: b64u.encode(iv), ciphertext: b64u.encode(ciphertext), padded: true as const };
 }
 
 export class DataEnvelopeError extends Error {
@@ -103,7 +132,9 @@ export function openRecord(record: SealedRecord, recordKey: Uint8Array | string)
   if (!isWellFormedSealedRecord(record)) throw new DataEnvelopeError("Not a sealed record");
   try {
     const key = typeof recordKey === "string" ? b64u.decode(recordKey) : recordKey;
-    return gcm(key, b64u.decode(record.iv), recordAad(record.collection, record.recordId)).decrypt(b64u.decode(record.ciphertext));
+    const padded = record.padded === true;
+    const out = gcm(key, b64u.decode(record.iv), recordAad(record.collection, record.recordId, padded)).decrypt(b64u.decode(record.ciphertext));
+    return padded ? unpad(out) : out;
   } catch (err) {
     throw new DataEnvelopeError("Record did not open: wrong key, or the record was altered or moved", { cause: err });
   }
@@ -140,13 +171,39 @@ export interface ReadMandate {
   maxPerDay: number;
   /** ISO 8601. */
   expiresAt: string;
+  /**
+   * The reader's device encryption key (X25519 public key, base64url).
+   * Record keys are released only encrypted to it, so they open on the
+   * reader's device and nowhere on the way: an app server relaying reads
+   * sees ciphertext. Required unless the key service is told otherwise.
+   */
+  readerBoxKey?: string;
+  /** Hours of the day (UTC, start inclusive, end exclusive) when reads are allowed, e.g. [13, 23]. Wraps past midnight if start > end. */
+  activeHours?: [number, number];
+  /**
+   * Emergency access ("break glass"): needs two authorities, may last at
+   * most 4 hours from `validFrom`, and alerts on every read.
+   */
+  emergency?: boolean;
+  /** ISO 8601. Reads before this are refused. Required for emergency mandates. */
+  validFrom?: string;
 }
+
+/** Longest an emergency mandate may last. */
+export const EMERGENCY_MAX_MS = 4 * 3_600_000;
 
 export const READ_MANDATE_PREFIX = "spin/read-mandate/v1\n";
 export const MAX_MANDATE_ITEMS = 50;
 
 export function canonicalReadMandate(m: ReadMandate): string {
-  return JSON.stringify([m.v, m.mandateId, m.readerId, m.readerKeyId, m.readerKeyFingerprint, m.collections, m.purposes, m.maxPerHour, m.maxPerDay, m.expiresAt]);
+  const base: unknown[] = [m.v, m.mandateId, m.readerId, m.readerKeyId, m.readerKeyFingerprint, m.collections, m.purposes, m.maxPerHour, m.maxPerDay, m.expiresAt];
+  // Optional terms, in a fixed order, appended only when present.
+  const ext: [string, unknown][] = [];
+  if (m.readerBoxKey !== undefined) ext.push(["readerBoxKey", m.readerBoxKey]);
+  if (m.activeHours !== undefined) ext.push(["activeHours", m.activeHours]);
+  if (m.emergency !== undefined) ext.push(["emergency", m.emergency]);
+  if (m.validFrom !== undefined) ext.push(["validFrom", m.validFrom]);
+  return JSON.stringify(ext.length ? [...base, ext] : base);
 }
 
 /** The 32 bytes an authority's device signs to grant a read mandate. */
@@ -180,8 +237,67 @@ export function isWellFormedReadMandate(m: unknown): m is ReadMandate {
     isLimit(x.maxPerHour) &&
     isLimit(x.maxPerDay) &&
     (x.maxPerHour as number) <= (x.maxPerDay as number) &&
-    isIsoDate(x.expiresAt)
+    isIsoDate(x.expiresAt) &&
+    (x.readerBoxKey === undefined || (typeof x.readerBoxKey === "string" && /^[A-Za-z0-9_-]{43}$/.test(x.readerBoxKey))) &&
+    (x.activeHours === undefined || isHours(x.activeHours)) &&
+    (x.emergency === undefined || x.emergency === true) &&
+    (x.validFrom === undefined || isIsoDate(x.validFrom)) &&
+    (x.emergency !== true || (x.validFrom !== undefined && Date.parse(x.expiresAt as string) - Date.parse(x.validFrom as string) <= EMERGENCY_MAX_MS))
   );
+}
+
+function isHours(x: unknown): x is [number, number] {
+  return Array.isArray(x) && x.length === 2 && x.every((h) => Number.isInteger(h) && h >= 0 && h <= 24) && x[0] !== x[1];
+}
+
+// ── Delivering a record key to the reader's device ───────────────────────────
+
+/** A reader device's encryption key pair (X25519). The private key never leaves the device. */
+export function newBoxKeyPair(): { publicKey: string; privateKey: Uint8Array } {
+  const { secretKey, publicKey } = x25519.keygen();
+  return { publicKey: b64u.encode(publicKey), privateKey: secretKey };
+}
+
+function deliveryAad(collection: string, recordId: string, readerId: string): Uint8Array {
+  return enc.encode(JSON.stringify(["spin/data-delivery/v1", collection, recordId, readerId]));
+}
+
+function deliveryKey(shared: Uint8Array, ephPub: Uint8Array, readerPub: Uint8Array): Uint8Array {
+  const salt = new Uint8Array(64);
+  salt.set(ephPub, 0);
+  salt.set(readerPub, 32);
+  return hkdf(sha256, shared, salt, enc.encode("spin/data-delivery/v1"), 32);
+}
+
+/**
+ * Encrypt a record key to a reader's device key: ephemeral X25519, HKDF-SHA256,
+ * AES-256-GCM, bound to the record and the reader. base64url of
+ * ephemeralPublic(32) || iv(12) || ciphertext(48).
+ */
+export function sealKeyForReader(recordKey: Uint8Array, readerBoxKey: string, ctx: { collection: string; recordId: string; readerId: string }): string {
+  const readerPub = b64u.decode(readerBoxKey);
+  const eph = x25519.keygen();
+  const key = deliveryKey(x25519.getSharedSecret(eph.secretKey, readerPub), eph.publicKey, readerPub);
+  const iv = randomBytes(12);
+  const ct = gcm(key, iv, deliveryAad(ctx.collection, ctx.recordId, ctx.readerId)).encrypt(recordKey);
+  const out = new Uint8Array(32 + 12 + ct.length);
+  out.set(eph.publicKey, 0);
+  out.set(iv, 32);
+  out.set(ct, 44);
+  return b64u.encode(out);
+}
+
+/** On the reader's device: recover the record key the key service sealed to it. Throws DataEnvelopeError if it wasn't for this device, record or reader. */
+export function openDeliveredKey(sealedKey: string, boxPrivateKey: Uint8Array, ctx: { collection: string; recordId: string; readerId: string }): Uint8Array {
+  try {
+    const raw = b64u.decode(sealedKey);
+    const ephPub = raw.subarray(0, 32);
+    const readerPub = x25519.getPublicKey(boxPrivateKey);
+    const key = deliveryKey(x25519.getSharedSecret(boxPrivateKey, ephPub), ephPub, readerPub);
+    return gcm(key, raw.subarray(32, 44), deliveryAad(ctx.collection, ctx.recordId, ctx.readerId)).decrypt(raw.subarray(44));
+  } catch (err) {
+    throw new DataEnvelopeError("Delivered key did not open on this device", { cause: err });
+  }
 }
 
 /** Fingerprint of a device key (scheme + public key), as a read mandate pins it. */
@@ -254,6 +370,16 @@ export function newReadRequest(p: {
     issuedAt: (p.now ?? new Date()).toISOString(),
     nonce: b64u.encode(randomBytes(16)),
   };
+}
+
+/**
+ * A stable, opaque row id for a natural key such as a medical record number,
+ * so the database's ids don't reveal who a row is about. HMAC-SHA256 under a
+ * key the database doesn't hold (keep it with the app's other secrets).
+ */
+export function opaqueRecordId(secret: Uint8Array, collection: string, naturalId: string): string {
+  if (secret.length < 32) throw new DataEnvelopeError("opaqueRecordId needs a secret of at least 32 bytes");
+  return "r_" + b64u.encode(hmac(sha256, secret, enc.encode(JSON.stringify(["spin/record-id/v1", collection, naturalId]))).subarray(0, 18));
 }
 
 /** A fresh random id, e.g. for a mandate. */

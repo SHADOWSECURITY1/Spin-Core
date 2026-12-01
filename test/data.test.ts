@@ -21,7 +21,7 @@ import {
   type SealedRecord,
   type SignedReadRequest,
 } from "../src/data/index.js";
-import { RP, ed25519Signer, passkeySigner, type SigningDevice } from "./helpers/data-device.js";
+import { RP, ed25519Signer, openOnDevice, passkeySigner, type SigningDevice } from "./helpers/data-device.js";
 
 function setup(opts: { mandate?: Partial<ReadMandate>; reader?: SigningDevice; keyring?: ReturnType<typeof softwareDataKeyring> } = {}) {
   let now = new Date("2026-11-07T12:00:00Z");
@@ -45,6 +45,7 @@ function setup(opts: { mandate?: Partial<ReadMandate>; reader?: SigningDevice; k
     readerId: reader.key.ownerId,
     readerKeyId: reader.key.keyId,
     readerKeyFingerprint: dataKeyFingerprint(reader.key),
+    readerBoxKey: reader.box.publicKey,
     collections: ["patients"],
     purposes: ["treatment"],
     maxPerHour: 5,
@@ -76,7 +77,8 @@ test("sealed rows hold no plaintext, and a signed read inside the mandate opens 
   assert.doesNotMatch(JSON.stringify(row), /Jane|asthma|1980/);
   const r = await s.service.release(s.ask(row), row);
   assert.ok(r.ok, JSON.stringify(r));
-  assert.equal(openRecordText(row, r.recordKey), "Jane Doe, DOB 1980-02-03, diagnosis: asthma");
+  assert.equal(openOnDevice(s.reader, row, r), "Jane Doe, DOB 1980-02-03, diagnosis: asthma");
+  assert.equal(r.ok && r.recordKey, undefined, "the raw key never leaves the key service");
   assert.equal(s.store.audit.at(-1)?.outcome, "released");
   assert.equal(s.store.audit.at(-1)?.traceId, r.traceId);
 });
@@ -98,7 +100,7 @@ test("values can't be swapped between rows or moved to another collection", asyn
   const r = await s.service.release(s.ask(a), a);
   assert.ok(r.ok);
   // B's ciphertext pasted into A's row: A's key doesn't open it.
-  assert.throws(() => openRecordText({ ...a, iv: b.iv, ciphertext: b.ciphertext }, r.recordKey), DataEnvelopeError);
+  assert.throws(() => openOnDevice(s.reader, { ...a, iv: b.iv, ciphertext: b.ciphertext }, r), DataEnvelopeError);
   // A's row relabeled as another record or collection: the key service won't unwrap it.
   for (const moved of [{ ...a, recordId: "p9" }, { ...a, collection: "staff" }]) {
     const res = await s.service.release(s.ask(moved), moved);
