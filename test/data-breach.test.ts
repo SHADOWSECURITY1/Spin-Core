@@ -44,7 +44,7 @@ import {
   type SealedRecord,
   type SignedReadRequest,
 } from "../src/data/index.js";
-import { RP, ed25519Signer, passkeySigner, type SigningDevice } from "./helpers/data-device.js";
+import { RP, ed25519Signer, openOnDevice, passkeySigner, type SigningDevice } from "./helpers/data-device.js";
 
 const PATIENTS = 1_000;
 const PER_HOUR = 20;
@@ -66,6 +66,7 @@ async function hospital() {
       readerId: reader.key.ownerId,
       readerKeyId: reader.key.keyId,
       readerKeyFingerprint: dataKeyFingerprint(reader.key),
+    readerBoxKey: reader.box.publicKey,
       collections: ["patients"],
       purposes: ["treatment"],
       maxPerHour: PER_HOUR,
@@ -182,7 +183,7 @@ test("3. a stolen, unlocked doctor's phone driven by an extraction agent gets a 
   for (let hour = 0; hour < 24; hour++) {
     for (const row of h.rows) {
       const r = await h.service.release(h.signedBy(doctor, m.mandateId, row), row);
-      if (r.ok) stolen.push(openRecordText(row, r.recordKey));
+      if (r.ok) stolen.push(openOnDevice(doctor, row, r));
       else lastReason = r.reason;
       if (lastReason === "reader_frozen") break;
     }
@@ -214,7 +215,7 @@ test("positive control: a legitimate reader still reads, for the stated purpose"
   const row = h.rows[42]!;
   const r = await h.service.release(h.signedBy(nurse, m.mandateId, row), row);
   assert.ok(r.ok);
-  assert.equal(openRecordText(row, r.recordKey), h.secrets[42]);
+  assert.equal(openOnDevice(nurse, row, r), h.secrets[42]);
   // The same nurse, the same record, a purpose she wasn't granted: refused.
   const r2 = await h.service.release(h.signedBy(nurse, m.mandateId, row, "research"), row);
   assert.equal(!r2.ok && r2.reason, "mandate_mismatch");

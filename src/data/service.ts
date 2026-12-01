@@ -30,6 +30,7 @@ import {
   b64u,
   dataKeyFingerprint,
   encryptRecord,
+  sealKeyForReader,
   isWellFormedReadMandate,
   isWellFormedReadRequest,
   isWellFormedSealedRecord,
@@ -59,6 +60,12 @@ export interface SignedReadMandate extends KeyProof {
   mandate: ReadMandate;
   /** The authority device key that signed it. */
   keyId: string;
+  /**
+   * A second authority's signature over the same mandate. Required for
+   * emergency mandates and for limits above the key service's two-person
+   * threshold. Must be a different person from the first signer.
+   */
+  cosign?: KeyProof & { keyId: string };
 }
 
 export interface SignedReadRequest extends KeyProof {
@@ -76,12 +83,19 @@ export type ReadRejection =
   | "record_mismatch"
   | "limit_hourly"
   | "limit_daily"
+  /** Outside the mandate's allowed hours. */
+  | "outside_hours"
   /** A decoy was touched. Deliberately vague to the caller; the audit says more. */
   | "denied"
   | "key_unavailable";
 
 export type ReleaseResult =
-  | { ok: true; recordKey: string; traceId: string }
+  /**
+   * `sealedKey`: the record key encrypted to the reader's device (open it
+   * there with openDeliveredKey). `recordKey`: the raw key, only for
+   * mandates without a device key when the service allows that.
+   */
+  | { ok: true; sealedKey?: string; recordKey?: string; traceId: string }
   | { ok: false; reason: ReadRejection; traceId: string };
 
 export interface ReadAuditEvent {
@@ -98,12 +112,19 @@ export interface ReadAuditEvent {
 }
 
 export interface DataAlert {
-  type: "decoy_touched";
+  /**
+   * decoy_touched: a decoy was requested; the reader is frozen.
+   * limit_reached: a reader hit an hourly or daily limit, often a sign of extraction.
+   * outside_hours: a read was attempted outside the mandate's allowed hours.
+   * break_glass_read: a record was released under an emergency mandate.
+   */
+  type: "decoy_touched" | "limit_reached" | "outside_hours" | "break_glass_read";
   at: Date;
   traceId: string;
   readerId: string;
   collection: string;
   recordId: string;
+  mandateId?: string;
 }
 
 /**
@@ -142,8 +163,20 @@ export interface DataKeyServiceOptions {
   now?: () => Date;
   /** How old a read request may be. Default 2 minutes. */
   maxRequestAgeMs?: number;
-  /** Called when a decoy is touched, after the reader is frozen. Don't let it throw. */
+  /** Called on decoys (after the freeze), limits hit, out-of-hours attempts and emergency reads. Don't let it throw. */
   onAlert?: (alert: DataAlert) => void | Promise<void>;
+  /**
+   * Release record keys only encrypted to the reader's device key named in
+   * the mandate (`readerBoxKey`). Default true. Set false only for readers
+   * that are themselves servers you trust with plaintext.
+   */
+  requireDeviceDelivery?: boolean;
+  /** Readers whose hourly limit is above this must sign with a device-bound key (no synced passkeys). Default 20. */
+  deviceBoundAbovePerHour?: number;
+  /** Mandates whose hourly limit is above this need a second authority. Default 50. */
+  twoPersonAbovePerHour?: number;
+  /** Let authorities sign with synced passkeys. Default false: whoever takes over their cloud account would get the power to grant access. */
+  allowSyncedAuthorityPasskeys?: boolean;
 }
 
 const FUTURE_SKEW_MS = 30_000;
@@ -154,7 +187,7 @@ function asPayerKey(k: DataKey): PayerKey {
   return { payerId: k.ownerId, keyId: k.keyId, scheme: k.scheme, publicKey: k.publicKey, revokedAt: k.revokedAt };
 }
 
-/** True iff `sm` is a well-formed mandate signed by `authority`, which is not the reader. Never throws. */
+/** True iff `sm` is a well-formed mandate signed by `authority`, which is not the reader. Never throws. Does not check the cosignature. */
 export function verifySignedReadMandate(sm: SignedReadMandate, authority: DataKey, webauthn?: WebAuthnPolicy): boolean {
   try {
     if (!isWellFormedReadMandate(sm.mandate)) return false;
@@ -175,6 +208,11 @@ export class DataKeyService {
   private readonly now: () => Date;
   private readonly maxAge: number;
   private readonly onAlert: DataKeyServiceOptions["onAlert"];
+  private readonly requireDelivery: boolean;
+  private readonly deviceBoundAbove: number;
+  private readonly twoPersonAbove: number;
+  private readonly authorityWebauthn: WebAuthnPolicy | undefined;
+  private readonly lastLimitAlert = new Map<string, number>();
 
   constructor(opts: DataKeyServiceOptions) {
     this.store = opts.store;
@@ -184,6 +222,10 @@ export class DataKeyService {
     this.now = opts.now ?? (() => new Date());
     this.maxAge = opts.maxRequestAgeMs ?? 120_000;
     this.onAlert = opts.onAlert;
+    this.requireDelivery = opts.requireDeviceDelivery ?? true;
+    this.deviceBoundAbove = opts.deviceBoundAbovePerHour ?? 20;
+    this.twoPersonAbove = opts.twoPersonAbovePerHour ?? 50;
+    this.authorityWebauthn = opts.webauthn && { ...opts.webauthn, deviceBoundOnly: !opts.allowSyncedAuthorityPasskeys };
   }
 
   /** Seal a value for storage. The app server can seal without being able to read anything back. */
@@ -222,6 +264,13 @@ export class DataKeyService {
       await this.store.appendAudit({ ...base, reason });
       return { ok: false, reason, traceId };
     };
+    const alert = async (type: DataAlert["type"], mandateId?: string) => {
+      try {
+        await this.onAlert?.({ type, at, traceId, readerId: req.readerId, collection: req.collection, recordId: req.recordId, mandateId });
+      } catch {
+        // An alerting fault must not change the decision.
+      }
+    };
 
     if (!wellFormed || !isWellFormedSealedRecord(record)) return refuse("request_invalid");
 
@@ -246,13 +295,26 @@ export class DataKeyService {
     const stored = await this.store.findMandate(req.mandateId);
     const m = stored?.signed.mandate;
     if (!stored || !m || stored.revokedAt || m.mandateId !== req.mandateId) return refuse("mandate_invalid");
-    const authority = this.authorities.get(stored.signed.keyId);
-    if (!authority || !verifySignedReadMandate(stored.signed, authority, this.webauthn)) return refuse("mandate_invalid");
+    if (!this.approvalValid(stored.signed)) return refuse("mandate_invalid");
     if (Date.parse(m.expiresAt) <= at.getTime()) return refuse("mandate_invalid");
+    if (m.validFrom !== undefined && Date.parse(m.validFrom) > at.getTime()) return refuse("mandate_invalid");
+    // Record keys go to the reader's device, not to whoever relays the request.
+    if (this.requireDelivery && !m.readerBoxKey) return refuse("mandate_invalid");
     if (m.readerId !== req.readerId || m.readerKeyId !== req.keyId) return refuse("mandate_invalid");
     // The key that signed must be the very key the authority approved.
     if (m.readerKeyFingerprint !== dataKeyFingerprint(readerKey)) return refuse("mandate_invalid");
+    // High limits and emergency access need a key that can't be synced to another device.
+    if ((m.emergency || m.maxPerHour > this.deviceBoundAbove) && readerKey.scheme === "webauthn-es256") {
+      const strict = this.webauthn && { ...this.webauthn, deviceBoundOnly: true };
+      if (!verifyKeySignature(asPayerKey(readerKey), readRequestChallenge(req), signed, strict)) return refuse("signature_invalid");
+    }
     if (!m.collections.includes(req.collection) || !m.purposes.includes(req.purpose)) return refuse("mandate_mismatch");
+
+    if (m.activeHours && !withinHours(at, m.activeHours)) {
+      const r = await refuse("outside_hours");
+      await alert("outside_hours", m.mandateId);
+      return r;
+    }
 
     // 5. The request is for this record.
     if (record.collection !== req.collection || record.recordId !== req.recordId) return refuse("record_mismatch");
@@ -276,8 +338,16 @@ export class DataKeyService {
       daySince: new Date(at.getTime() - DAY_MS),
       perDay: m.maxPerDay,
     });
-    if (budget === "hour") return refuse("limit_hourly");
-    if (budget === "day") return refuse("limit_daily");
+    if (budget === "hour" || budget === "day") {
+      const r = await refuse(budget === "hour" ? "limit_hourly" : "limit_daily");
+      // One alert per mandate per hour: an extraction run hits the limit over and over.
+      const last = this.lastLimitAlert.get(m.mandateId) ?? 0;
+      if (at.getTime() - last >= HOUR_MS) {
+        this.lastLimitAlert.set(m.mandateId, at.getTime());
+        await alert("limit_reached", m.mandateId);
+      }
+      return r;
+    }
 
     // 8. Unwrap. Fails closed.
     let recordKey: Uint8Array;
@@ -287,10 +357,35 @@ export class DataKeyService {
       return refuse("key_unavailable");
     }
     await this.store.appendAudit({ ...base, outcome: "released" });
-    const out = b64u.encode(recordKey);
-    recordKey.fill(0);
-    return { ok: true, recordKey: out, traceId };
+    if (m.emergency) await alert("break_glass_read", m.mandateId);
+    try {
+      if (m.readerBoxKey) {
+        return { ok: true, sealedKey: sealKeyForReader(recordKey, m.readerBoxKey, { collection: req.collection, recordId: req.recordId, readerId: req.readerId }), traceId };
+      }
+      return { ok: true, recordKey: b64u.encode(recordKey), traceId };
+    } finally {
+      recordKey.fill(0);
+    }
   }
+
+  /** The mandate's signer is a configured authority; a second, different authority cosigned when the mandate needs it. */
+  private approvalValid(sm: SignedReadMandate): boolean {
+    const m = sm.mandate;
+    const first = this.authorities.get(sm.keyId);
+    if (!first || !verifySignedReadMandate(sm, first, this.authorityWebauthn)) return false;
+    const needsTwo = m.emergency === true || m.maxPerHour > this.twoPersonAbove;
+    if (!needsTwo) return true;
+    const c = sm.cosign;
+    if (!c || c.keyId === sm.keyId) return false;
+    const second = this.authorities.get(c.keyId);
+    if (!second || second.ownerId === first.ownerId) return false;
+    return verifySignedReadMandate({ ...c, mandate: m, keyId: c.keyId }, second, this.authorityWebauthn);
+  }
+}
+
+function withinHours(at: Date, [start, end]: [number, number]): boolean {
+  const h = at.getUTCHours();
+  return start < end ? h >= start && h < end : h >= start || h < end;
 }
 
 /** In-memory DataAccessStore for tests and demos. */

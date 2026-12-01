@@ -177,8 +177,13 @@ injection returns ciphertext.
 - the record isn't a **decoy**: touching one freezes the reader and calls
   `onAlert`.
 
-Every decision is audited with a trace id. Readers open records with
-`openRecord()` (portable, no Node APIs). `test/data-breach.test.ts` steals
+Every decision is audited with a trace id. Record keys are released sealed to
+the reader's device key (`readerBoxKey`), so an app server relaying reads sees
+only ciphertext; readers open them with `openDeliveredKey()` and `openRecord()`
+(portable, no Node APIs). Since 0.16 (red-team pass 4): approvers and
+high-limit readers can't use synced passkeys, large limits and emergency access
+need two approvers, emergency access lasts at most 4 hours and alerts on every
+read, and `activeHours` and limit alerts flag stolen logins. `test/data-breach.test.ts` steals
 the database, then the app server, then a doctor's unlocked phone driven by
 an extraction agent: the first two read nothing, the third reads at most one
 hour's budget and stops at the first decoy. Limits and design:
