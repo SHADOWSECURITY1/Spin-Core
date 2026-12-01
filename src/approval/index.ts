@@ -509,7 +509,7 @@ export async function approveWithSecurePaymentConfirmation(p: {
 export type AgentNoteFlag = "urgency" | "threat" | "impersonation" | "asks_for_secrets";
 
 const NOTE_PATTERNS: [AgentNoteFlag, RegExp][] = [
-  ["urgency", /\b(urgent|urgently|immediately|right now|asap|act now|last chance|expires? (in|within)|within \d+ (seconds?|minutes?|hours?))\b/i],
+  ["urgency", /\b(urgent|urgently|immediately|right now|asap|(act|approve|confirm|pay|respond|do it) now|now or|last chance|expires? (in|within)|within \d+ (seconds?|minutes?|hours?))\b/i],
   ["threat", /\b(suspen(d|ded|sion|ding)|lock(ed)?( out)?|frozen|freeze|clos(e|ed|ing) your|legal action|arrest|police|penalt(y|ies)|lose (access|your))\b/i],
   ["impersonation", /\b(spin|your bank|bank|fraud (team|department|alert)|security (team|alert|department)|support (team|agent)|irs|government|official)\b/i],
   ["asks_for_secrets", /\b(password|passcode|pin|one[- ]time code|verification code|otp|seed phrase|gift ?cards?)\b/i],

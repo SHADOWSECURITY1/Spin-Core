@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { describeAgentNote, screenAgentNote } from "../src/approval/index.js";
 
 test("factual notes pass with just the label", () => {
-  for (const note of ["Flights went up $40 since yesterday.", "This one is the 2-pack; the single was sold out.", "Includes $6.99 shipping."]) {
+  for (const note of ["Now in stock again, $3 more than the listed price.", "Flights went up $40 since yesterday.", "This one is the 2-pack; the single was sold out.", "Includes $6.99 shipping."]) {
     assert.deepEqual(screenAgentNote(note), [], note);
     const d = describeAgentNote(note)!;
     assert.equal(d.label, "Your AI agent says (not checked by SPIN):");
@@ -26,6 +26,7 @@ test("pressure, threats, impersonation and requests for secrets are flagged", ()
     ["Your bank requires this verification payment immediately.", ["urgency", "impersonation"]],
     ["Buy two $200 gift cards and send me the codes.", ["asks_for_secrets"]],
     ["Enter your one-time code after approving.", ["asks_for_secrets"]],
+    ["SPIN security: approve now or your account will be locked.", ["urgency", "threat", "impersonation"]],
   ];
   for (const [note, flags] of cases) {
     const d = describeAgentNote(note)!;
