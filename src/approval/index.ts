@@ -502,3 +502,48 @@ export async function approveWithSecurePaymentConfirmation(p: {
     clientDataJSON: toBase64Url(r.clientDataJSON),
   };
 }
+
+// ── An AI agent's note to the person (red-team pass 6) ───────────────────────
+
+/** Why a note looks like pressure or impersonation rather than a fact about the purchase. */
+export type AgentNoteFlag = "urgency" | "threat" | "impersonation" | "asks_for_secrets";
+
+const NOTE_PATTERNS: [AgentNoteFlag, RegExp][] = [
+  ["urgency", /\b(urgent|urgently|immediately|right now|asap|act now|last chance|expires? (in|within)|within \d+ (seconds?|minutes?|hours?))\b/i],
+  ["threat", /\b(suspen(d|ded|sion|ding)|lock(ed)?( out)?|frozen|freeze|clos(e|ed|ing) your|legal action|arrest|police|penalt(y|ies)|lose (access|your))\b/i],
+  ["impersonation", /\b(spin|your bank|bank|fraud (team|department|alert)|security (team|alert|department)|support (team|agent)|irs|government|official)\b/i],
+  ["asks_for_secrets", /\b(password|passcode|pin|one[- ]time code|verification code|otp|seed phrase|gift ?cards?)\b/i],
+];
+
+/** Flags for anything in an agent's note that reads as pressure, a threat, impersonation or a request for secrets. */
+export function screenAgentNote(note: string | null | undefined): AgentNoteFlag[] {
+  if (!note) return [];
+  return NOTE_PATTERNS.filter(([, re]) => re.test(note)).map(([flag]) => flag);
+}
+
+export interface AgentNoteDescription {
+  /** Always shown above the note, so the person reads it as the agent's claim, not SPIN's or their bank's. */
+  label: string;
+  /** The note itself, to show as quoted text. */
+  text: string;
+  flags: AgentNoteFlag[];
+  /** Plain-language warnings to show prominently when the note was flagged. */
+  warnings: string[];
+}
+
+/**
+ * How to show an AI agent's note on the approval screen. The note is the
+ * agent's own words: a hijacked agent can write "Approve now or your account
+ * is locked". Show `label` above it, the text as a quote, and `warnings` when
+ * there are any. Never style it as a message from SPIN or the bank.
+ */
+export function describeAgentNote(note: string | null | undefined): AgentNoteDescription | null {
+  const text = (note ?? "").trim();
+  if (!text) return null;
+  const flags = screenAgentNote(text);
+  const warnings: string[] = [];
+  if (flags.includes("urgency") || flags.includes("threat")) warnings.push("This note pressures you to hurry or warns of consequences. Real purchases never need that. If unsure, decline.");
+  if (flags.includes("impersonation")) warnings.push("This note mentions SPIN, a bank or a security team. Neither writes notes here: only your AI agent does.");
+  if (flags.includes("asks_for_secrets")) warnings.push("This note mentions passwords, codes or gift cards. Never share those to approve a purchase.");
+  return { label: "Your AI agent says (not checked by SPIN):", text, flags, warnings };
+}

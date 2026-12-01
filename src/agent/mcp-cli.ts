@@ -10,6 +10,7 @@
  *   SPIN_PAYER_ID       the person this agent buys for
  *   SPIN_AGENT_KEY_ID   the keyId the agent's key was enrolled under
  *   SPIN_MANDATE_ID     optional: always buy under this rule
+ *   SPIN_ALLOW_ACCOUNT_KEY  "true" to accept an account-wide API key (default: only an agent key for SPIN_PAYER_ID)
  *   Signing key, one of:
  *     SPIN_AWS_KMS_KEY_ID      an AWS KMS ECC_NIST_P256 key (needs @aws-sdk/client-kms installed; AWS credentials as usual)
  *     SPIN_DEV_PRIVATE_KEY     a raw P-256 private key, hex. Development only.
@@ -58,6 +59,8 @@ async function main() {
     payerId: need("SPIN_PAYER_ID"),
     signer: await signerFromEnv(need("SPIN_AGENT_KEY_ID")),
     mandateId: process.env.SPIN_MANDATE_ID || undefined,
+    // Refuse account-wide keys unless the platform says otherwise.
+    allowAccountKey: process.env.SPIN_ALLOW_ACCOUNT_KEY === "true",
   });
   const handle = createSpinMcpHandler(agent);
   const send = (m: unknown) => process.stdout.write(JSON.stringify(m) + "\n");

@@ -49,6 +49,7 @@ function world() {
     return mandate.nonce;
   };
   const calls: string[] = [];
+  const keyScope: { scope: "agent" | "account"; payerId?: string } = { scope: "agent", payerId: "alice" };
   const requests = new Map<string, { id: string; status: string; purchase: SignedIntent["intent"]; note: string | null; expiresAt: string; payerId: string; agentKeyId: string; collectToken: string; approval?: SignedIntent }>();
   /** The person's phone approving a request, through the approval kit. */
   const personApproves = async (id: string) => {
@@ -69,6 +70,8 @@ function world() {
     const reply = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     if (new Headers(init?.headers).get("authorization") !== `Bearer ${API_KEY}`) return reply(401, { error: { code: "invalid_api_key", message: "bad key" } });
     let m: RegExpMatchArray | null;
+    // The key is an agent key scoped to alice (red-team pass 6).
+    if (method === "GET" && url.pathname === "/api/v1/pay/key") return reply(200, { environment: "test", scope: keyScope.scope, ...(keyScope.payerId ? { payerId: keyScope.payerId } : {}) });
     if (method === "GET" && (m = url.pathname.match(/^\/api\/v1\/pay\/payers\/([^/]+)\/mandates$/))) {
       const since = Date.now() - 86_400_000;
       return reply(200, {
@@ -86,7 +89,7 @@ function world() {
       const body = JSON.parse(String(init!.body));
       try {
         const out = await service.create(
-          { merchantId: body.merchantId, amount: body.amount, currency: body.currency, channel: body.channel },
+          { merchantId: body.merchantId, amount: body.amount, currency: body.currency, channel: body.channel, ...(body.orderRef ? { orderRef: body.orderRef } : {}) },
           { userId: "platform", payKeyId: "k" },
           { signedIntent: body.signedIntent as SignedIntent, requireCustomerSignature: true },
         );
@@ -129,7 +132,7 @@ function world() {
   };
   const agent = (over: Partial<ConstructorParameters<typeof SpinAgent>[0]> = {}) =>
     new SpinAgent({ baseUrl: "https://spin.test/api/v1/pay/", apiKey: API_KEY, payerId: "alice", signer: p256Signer("agent-1", dev.privateKey), fetch: fakeFetch, ...over });
-  return { service, mandates, setRule, agent, dev, calls, created, requests, personApproves };
+  return { service, mandates, setRule, agent, dev, calls, created, requests, personApproves, keyScope };
 }
 
 test("the agent buys within its rule; the card number works once, at that merchant, for that amount", async () => {
@@ -365,4 +368,39 @@ test("red-team pass 3, #7: another agent that learns a request id can't collect 
   const asked = (await handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "spin_request_approval", arguments: { merchantId: "coffee-co", amount: "30.00", currency: "USD" } } })) as any;
   const token = w.requests.get(asked.result.structuredContent.requestId)!.collectToken;
   assert.ok(!JSON.stringify(asked).includes(token));
+});
+
+test("red-team pass 6: the agent refuses an account-wide key, or another customer's agent key", async () => {
+  const w = world();
+  w.setRule();
+  w.keyScope.scope = "account";
+  delete w.keyScope.payerId;
+  const r = await w.agent().buy({ merchantId: "coffee-co", amount: 100, currency: "USD" });
+  assert.ok(!r.ok && r.code === "account_key_refused", JSON.stringify(r));
+  assert.ok(!w.calls.some((c) => c.startsWith("POST")), "nothing was bought");
+  // Only if the platform says so explicitly.
+  const allowed = await w.agent({ allowAccountKey: true }).buy({ merchantId: "coffee-co", amount: 100, currency: "USD" });
+  assert.ok(allowed.ok, JSON.stringify(allowed));
+
+  w.keyScope.scope = "agent";
+  w.keyScope.payerId = "bob";
+  const wrong = await w.agent().buy({ merchantId: "coffee-co", amount: 100, currency: "USD" });
+  assert.ok(!wrong.ok && wrong.code === "agent_key_mismatch", JSON.stringify(wrong));
+});
+
+test("red-team pass 6: with a card sink, the model never sees the card number; an order number binds the card", async () => {
+  const w = world();
+  w.setRule();
+  const handed: { handle: string; pan: string }[] = [];
+  const handle = createSpinMcpHandler(w.agent(), { cardSink: (c) => void handed.push(c) });
+  const res = (await handle({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "spin_buy", arguments: { merchantId: "coffee-co", amount: "1.00", currency: "USD", orderRef: "ORD-77" } } })) as any;
+  const seenByModel = JSON.stringify(res);
+  assert.equal(handed.length, 1);
+  assert.match(handed[0]!.pan, /^\d{16}$/);
+  assert.ok(!seenByModel.includes(handed[0]!.pan), "the full number isn't in the tool result");
+  assert.ok(seenByModel.includes(handed[0]!.pan.slice(-4)) && seenByModel.includes(handed[0]!.handle));
+  assert.match(res.result.content[0].text, /order ORD-77/);
+  // The card was created bound to the order.
+  const env = [...(w.service as any).store.envelopes.values()].at(-1);
+  assert.equal(env.orderRef, "ORD-77");
 });

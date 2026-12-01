@@ -159,6 +159,21 @@ stay in the server process and KMS. Configure with `SPIN_BASE_URL`,
            "SPIN_AWS_KMS_KEY_ID": "arn:aws:kms:..." } } } }
 ```
 
+## Agent hardening (0.18, red-team pass 6)
+
+- **Agent keys:** `SpinAgent` (and `spin-mcp`) checks `GET /key` and refuses
+  an account-wide API key unless `allowAccountKey` (`SPIN_ALLOW_ACCOUNT_KEY`)
+  is set. Give each agent a key scoped to its customer
+  (`POST /payers/{payerId}/agent-keys`), so a hijacked agent runtime can't
+  reach the account's other customers.
+- **Card numbers out of the model:** `createSpinMcpHandler(agent, { cardSink })`
+  shows the model only the last 4 digits and a handle; the full number goes to
+  the platform's checkout code. `orderRef` on `buy()` and the `spin_buy` tool
+  binds the card to the merchant's order.
+- **The agent's note:** `describeAgentNote()` and `screenAgentNote()` in the
+  approval kit label a note as the agent's unverified words and flag
+  pressure, threats, impersonation and requests for secrets.
+
 ## Order binding and agent caps (0.17)
 
 `orderRef` binds a card number to one order: set it when creating the envelope
