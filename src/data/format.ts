@@ -8,6 +8,7 @@
 import { gcm } from "@noble/ciphers/aes.js";
 import { randomBytes } from "@noble/ciphers/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
+import { hmac } from "@noble/hashes/hmac.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { x25519 } from "@noble/curves/ed25519.js";
 
@@ -48,7 +49,16 @@ export interface SealedRecord {
   iv: string;
   /** base64url: AES-256-GCM(recordKey, plaintext), tag included. */
   ciphertext: string;
+  /**
+   * The plaintext was padded to a multiple of PAD_BLOCK bytes before
+   * encryption, so the ciphertext's length doesn't reveal the record's size.
+   * Set on everything sealed since 0.17; absent on older records.
+   */
+  padded?: true;
 }
+
+/** Records are padded to a multiple of this many bytes. */
+export const PAD_BLOCK = 256;
 
 export const MAX_ID_LENGTH = 200;
 
@@ -57,8 +67,24 @@ function isId(x: unknown): x is string {
 }
 
 /** Additional data bound into a record's ciphertext. */
-export function recordAad(collection: string, recordId: string): Uint8Array {
-  return enc.encode(JSON.stringify(["spin/data-record/v1", collection, recordId]));
+export function recordAad(collection: string, recordId: string, padded = false): Uint8Array {
+  // Padded records use their own label, so flipping the flag makes the record fail to open.
+  return enc.encode(JSON.stringify([padded ? "spin/data-record/v2-padded" : "spin/data-record/v1", collection, recordId]));
+}
+
+function pad(data: Uint8Array): Uint8Array {
+  const total = Math.ceil((data.length + 4) / PAD_BLOCK) * PAD_BLOCK;
+  const out = new Uint8Array(total);
+  new DataView(out.buffer).setUint32(0, data.length);
+  out.set(data, 4);
+  return out;
+}
+
+function unpad(data: Uint8Array): Uint8Array {
+  if (data.length < 4) throw new Error("short");
+  const n = new DataView(data.buffer, data.byteOffset, data.byteLength).getUint32(0);
+  if (n > data.length - 4) throw new Error("bad padding");
+  return data.slice(4, 4 + n);
 }
 
 /** Additional data bound into a record key's wrapping: the key unwraps only for this record. */
@@ -76,7 +102,8 @@ export function isWellFormedSealedRecord(r: unknown): r is SealedRecord {
     isId(x.kekId) &&
     typeof x.wrappedKey === "string" &&
     typeof x.iv === "string" &&
-    typeof x.ciphertext === "string"
+    typeof x.ciphertext === "string" &&
+    (x.padded === undefined || x.padded === true)
   );
 }
 
@@ -84,9 +111,9 @@ export function isWellFormedSealedRecord(r: unknown): r is SealedRecord {
 export function encryptRecord(collection: string, recordId: string, plaintext: Uint8Array | string) {
   const key = randomBytes(32);
   const iv = randomBytes(12);
-  const data = typeof plaintext === "string" ? enc.encode(plaintext) : plaintext;
-  const ciphertext = gcm(key, iv, recordAad(collection, recordId)).encrypt(data);
-  return { key, iv: b64u.encode(iv), ciphertext: b64u.encode(ciphertext) };
+  const data = pad(typeof plaintext === "string" ? enc.encode(plaintext) : plaintext);
+  const ciphertext = gcm(key, iv, recordAad(collection, recordId, true)).encrypt(data);
+  return { key, iv: b64u.encode(iv), ciphertext: b64u.encode(ciphertext), padded: true as const };
 }
 
 export class DataEnvelopeError extends Error {
@@ -105,7 +132,9 @@ export function openRecord(record: SealedRecord, recordKey: Uint8Array | string)
   if (!isWellFormedSealedRecord(record)) throw new DataEnvelopeError("Not a sealed record");
   try {
     const key = typeof recordKey === "string" ? b64u.decode(recordKey) : recordKey;
-    return gcm(key, b64u.decode(record.iv), recordAad(record.collection, record.recordId)).decrypt(b64u.decode(record.ciphertext));
+    const padded = record.padded === true;
+    const out = gcm(key, b64u.decode(record.iv), recordAad(record.collection, record.recordId, padded)).decrypt(b64u.decode(record.ciphertext));
+    return padded ? unpad(out) : out;
   } catch (err) {
     throw new DataEnvelopeError("Record did not open: wrong key, or the record was altered or moved", { cause: err });
   }
@@ -341,6 +370,16 @@ export function newReadRequest(p: {
     issuedAt: (p.now ?? new Date()).toISOString(),
     nonce: b64u.encode(randomBytes(16)),
   };
+}
+
+/**
+ * A stable, opaque row id for a natural key such as a medical record number,
+ * so the database's ids don't reveal who a row is about. HMAC-SHA256 under a
+ * key the database doesn't hold (keep it with the app's other secrets).
+ */
+export function opaqueRecordId(secret: Uint8Array, collection: string, naturalId: string): string {
+  if (secret.length < 32) throw new DataEnvelopeError("opaqueRecordId needs a secret of at least 32 bytes");
+  return "r_" + b64u.encode(hmac(sha256, secret, enc.encode(JSON.stringify(["spin/record-id/v1", collection, naturalId]))).subarray(0, 18));
 }
 
 /** A fresh random id, e.g. for a mandate. */

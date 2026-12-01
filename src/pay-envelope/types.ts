@@ -53,6 +53,13 @@ export interface PayEnvelopeRecord<UserId = string, KeyId = string> {
    * prefix. Optional for stores that predate 0.11; null = unknown.
    */
   environment?: PayEnvelopeEnvironment | null;
+  /**
+   * The merchant's own order reference, when the envelope is bound to one
+   * order. The merchant must present the same reference to charge it, so a
+   * number skimmed from the checkout page and raced at the same merchant for
+   * a different order is declined. Optional for stores that predate 0.17.
+   */
+  orderRef?: string | null;
 }
 
 export type PayEnvelopeEnvironment = "test" | "live";
@@ -72,6 +79,8 @@ export interface CreatePayEnvelopeInput {
   channel?: string;
   idempotencyKey?: string;
   metadata?: Record<string, unknown>;
+  /** Bind the card number to this one order (1-128 printable characters). */
+  orderRef?: string;
 }
 
 export interface CreatePayEnvelopeOutput {
@@ -86,6 +95,8 @@ export interface TransactionContext {
   amount: number;
   currency: string;
   channel?: string;
+  /** The order being charged. Required when the envelope is bound to an order. */
+  orderRef?: string;
 }
 
 export interface ResolvePayEnvelopeInput {

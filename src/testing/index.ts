@@ -95,6 +95,17 @@ export function payEnvelopeStoreConformance<UserId, KeyId>(
       }),
     },
     {
+      name: "keeps the order an envelope is bound to",
+      run: withStore(async (store) => {
+        const bound = envelope({ orderRef: "order-7781" });
+        const unbound = envelope();
+        await store.insert(bound);
+        await store.insert(unbound);
+        assert.equal((await store.findById(bound.id))?.orderRef, "order-7781");
+        assert.equal((await store.findById(unbound.id))?.orderRef ?? null, null);
+      }),
+    },
+    {
       name: "idempotency keys are scoped to the API key",
       run: withStore(async (store) => {
         await store.insert(envelope({ idempotencyKey: "order-1" }));

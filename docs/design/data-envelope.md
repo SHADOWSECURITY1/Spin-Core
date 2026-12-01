@@ -32,6 +32,17 @@ database that handed readable rows to whoever reached it.
 | Reads at 3 a.m. from a stolen login | Optional `activeHours`; outside them, refused and alerted. |
 | An extraction run working through the hourly limit | `limit_reached` alert, once per mandate per hour. |
 
+## Red-team pass 5 (0.17)
+
+| Attack | Rule now |
+|---|---|
+| Someone with write access to the key service's database deletes or edits log entries | The audit log is a SHA-256 hash chain; `verifyAuditChain()` finds the first broken entry. Keep a copy of the latest hash outside the database to catch the newest entries being cut off. |
+| Same, quietly unfreezing a reader or un-revoking a mandate | Revocations and unfreezes go through the key service (`revokeMandate`, `unfreezeReader`) and are logged. `frozenByAudit()` lists readers the log says are frozen, to compare with the store. |
+| Ciphertext length reveals the record's size | Records are padded to 256-byte blocks before encryption (`padded: true`, its own label so the flag can't be flipped). Older records still open. |
+| Row ids are medical record numbers | `opaqueRecordId(secret, collection, naturalId)`: a stable HMAC id that reveals nothing without the secret. |
+
+Not done: an alert on a reader's first reads from a new device. Limits, hours and decoys cover the extraction case; this would add earlier warning.
+
 ### Decoys that blend in
 
 A decoy only catches an attacker who can't tell it apart from a real row:

@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { isValidLuhn, projectPan } from "./luhn.js";
 import { planResolution } from "./evaluate.js";
+import { isOrderRef } from "./intent-format.js";
 import { signReceipt } from "./receipt.js";
 import {
   assertValidSecrets,
@@ -75,6 +76,14 @@ export interface PayEnvelopeServiceOptions<UserId, KeyId> {
    */
   mandates?: MandateStore;
   /**
+   * Most all AI-agent purchases through one integrator (one API key owner)
+   * may total over any rolling 24 hours, per currency, in minor units,
+   * across every customer's mandate. If the integrator's agent platform is
+   * hacked, every mandate can be spent at once; this caps that. Reserved
+   * atomically through the mandate store. Unset: no cap.
+   */
+  agentDailyCapPerIntegrator?: number;
+  /**
    * The verified name of a payee merchant, or null if unknown. When it gives a
    * name, a Secure Payment Confirmation approval must have shown exactly that
    * payee (the browser draws it, so a compromised page can't fake it).
@@ -107,6 +116,7 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
   private readonly payerKeys: PayerKeyStore | undefined;
   private readonly webauthn: WebAuthnPolicy | undefined;
   private readonly mandates: MandateStore | undefined;
+  private readonly agentCap: number | undefined;
   private readonly payeeName: PayEnvelopeServiceOptions<UserId, KeyId>["payeeName"];
   private readonly bin6: string;
   private readonly testBin6: string;
@@ -130,6 +140,10 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
     this.testBin6 = opts.testBin6 ?? DEFAULT_TEST_BIN;
     if (!/^\d{6}$/.test(this.testBin6) || this.testBin6 === this.bin6) throw new Error("testBin6 must be 6 digits, different from bin6");
     this.defaultTtlSeconds = opts.defaultTtlSeconds ?? DEFAULT_TTL_SECONDS;
+    this.agentCap = opts.agentDailyCapPerIntegrator;
+    if (this.agentCap !== undefined && (!Number.isInteger(this.agentCap) || this.agentCap <= 0)) {
+      throw new RangeError("agentDailyCapPerIntegrator must be a positive integer (minor units)");
+    }
     this.now = opts.now ?? (() => new Date());
     this.onEventError =
       opts.onEventError ?? ((err) => console.error("[pay-envelope] event error:", err));
@@ -152,6 +166,9 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
     if (!Number.isInteger(input.amount) || input.amount <= 0) {
       throw new RangeError("amount must be a positive integer (minor units)");
     }
+    if (input.orderRef !== undefined && !isOrderRef(input.orderRef)) {
+      throw new RangeError("orderRef must be 1-128 printable characters");
+    }
     const tolerancePpm =
       input.amountTolerance === undefined || input.amountTolerance === 0
         ? null
@@ -169,6 +186,7 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
           existing.currency === input.currency &&
           existing.channel === (input.channel ?? null) &&
           existing.amountTolerancePpm === tolerancePpm &&
+          (existing.orderRef ?? null) === (input.orderRef ?? null) &&
           (existing.environment ?? null) === (owner.environment ?? null);
         if (!same) throw new PayEnvelopeIdempotencyConflictError();
         return await this.toCreateOutput(existing);
@@ -187,14 +205,28 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
       throw new PayEnvelopeIntentError("intent_required", "This API key requires a customer-signed intent.");
     }
     let mandateReservation: string | null = null;
+    let integratorReservation: string | null = null;
     if (si) {
       ({ until: expiresAt, mandateReservation } = await this.checkSignedIntent(si, input, tolerancePpm, createdAt, expiresAt));
     }
     try {
+      // An agent purchase also counts against the integrator's cap for all its customers' agents.
+      if (mandateReservation && this.agentCap !== undefined) {
+        integratorReservation = await this.mandates!.reserveMandateSpend(
+          `spin-agents:${String(owner.userId)}:${input.currency}`,
+          input.amount,
+          new Date(createdAt.getTime() - 86_400_000),
+          this.agentCap,
+        );
+        if (!integratorReservation) {
+          throw new PayEnvelopeIntentError("integrator_agent_limit", "AI-agent purchases through this account have reached their 24-hour cap.");
+        }
+      }
       return await this.issue(input, owner, tolerancePpm, createdAt, expiresAt, si);
     } catch (err) {
-      // Nothing was issued: give the mandate's 24-hour allowance back.
+      // Nothing was issued: give the 24-hour allowances back.
       if (mandateReservation) await this.mandates!.releaseMandateSpend(mandateReservation).catch(() => {});
+      if (integratorReservation) await this.mandates!.releaseMandateSpend(integratorReservation).catch(() => {});
       throw err;
     }
   }
@@ -240,6 +272,7 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
         amount: input.amount,
         currency: input.currency,
         expiresAt: expiresAt.toISOString(),
+        ...(input.orderRef !== undefined ? { orderRef: input.orderRef } : {}),
         // The customer's own signed approval: verifiable with their public key,
         // without trusting SPIN. Dispute evidence.
         ...(si ? { customerApproval: si } : {}),
@@ -263,6 +296,7 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
       receiptJws,
       metadata: input.metadata ?? null,
       environment: owner.environment ?? null,
+      orderRef: input.orderRef ?? null,
     });
 
     this.emit(envelopeId, owner, "created", {
@@ -402,6 +436,7 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
       intent.amount !== input.amount ||
       intent.currency !== input.currency ||
       intent.channel !== (input.channel ?? null) ||
+      (intent.orderRef ?? null) !== (input.orderRef ?? null) ||
       tolerancePpm !== null
     ) {
       throw new PayEnvelopeIntentError(

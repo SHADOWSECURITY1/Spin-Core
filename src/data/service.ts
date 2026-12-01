@@ -24,7 +24,7 @@
  * undo a revocation, a freeze or the read counts. So keep the store on the
  * key service's own database, out of the app server's reach.
  */
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { verifyKeySignature, type IntentScheme, type KeyProof, type PayerKey, type WebAuthnPolicy } from "../pay-envelope/intent.js";
 import {
   b64u,
@@ -107,8 +107,58 @@ export interface ReadAuditEvent {
   collection: string | null;
   recordId: string | null;
   purpose: string | null;
-  outcome: "released" | "refused";
+  /** "admin": a revocation or unfreeze, recorded so it can't be done quietly. */
+  outcome: "released" | "refused" | "admin";
   reason?: ReadRejection;
+  action?: "revoke_mandate" | "unfreeze_reader";
+  /** Who did an admin action, and why. */
+  note?: string;
+  /** The previous event's hash (null for the first event). */
+  prevHash: string | null;
+  /** SHA-256 over this event and prevHash: editing or deleting any event breaks the chain. */
+  hash: string;
+}
+
+/** An audit event before the key service chains it. */
+export type AuditDraft = Omit<ReadAuditEvent, "prevHash" | "hash">;
+
+/** The hash that chains `e` to the event before it. */
+export function auditHash(prevHash: string | null, e: AuditDraft): string {
+  const fields = [prevHash, e.traceId, e.at.toISOString(), e.readerId, e.keyId, e.mandateId, e.collection, e.recordId, e.purpose, e.outcome, e.reason ?? null, e.action ?? null, e.note ?? null];
+  return createHash("sha256").update(JSON.stringify(["spin/data-audit/v1", ...fields])).digest("hex");
+}
+
+/**
+ * Check an audit log, oldest first: every event's hash is right and points at
+ * the one before. A deleted, edited or reordered event shows up as a break.
+ * Keep a copy of the latest hash somewhere the database's admins can't
+ * write (a log service, a daily email) to also catch the newest events being cut off.
+ */
+export function verifyAuditChain(events: ReadonlyArray<ReadAuditEvent>): { ok: true; head: string | null } | { ok: false; index: number; problem: "hash" | "link" } {
+  let prev: string | null = null;
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i]!;
+    if (e.prevHash !== prev) return { ok: false, index: i, problem: "link" };
+    const { prevHash: _p, hash: _h, ...draft } = e;
+    if (auditHash(prev, draft) !== e.hash) return { ok: false, index: i, problem: "hash" };
+    prev = e.hash;
+  }
+  return { ok: true, head: prev };
+}
+
+/**
+ * Readers the audit log says should be frozen right now: frozen by a decoy
+ * and not unfrozen through the key service since. Compare with the store's
+ * frozen list: a reader frozen here but not there was unfrozen behind the
+ * key service's back.
+ */
+export function frozenByAudit(events: ReadonlyArray<ReadAuditEvent>): Set<string> {
+  const frozen = new Set<string>();
+  for (const e of events) {
+    if (e.reason === "denied" && e.readerId) frozen.add(e.readerId);
+    if (e.action === "unfreeze_reader" && e.readerId) frozen.delete(e.readerId);
+  }
+  return frozen;
 }
 
 export interface DataAlert {
@@ -146,6 +196,10 @@ export interface DataAccessStore {
   freezeReader(readerId: string, reason: string, at: Date): Promise<void>;
   isDecoy(collection: string, recordId: string): Promise<boolean>;
   appendAudit(event: ReadAuditEvent): Promise<void>;
+  /** The newest audit event's hash, or null if there are none. */
+  lastAuditHash(): Promise<string | null>;
+  revokeMandate(mandateId: string, at: Date): Promise<void>;
+  unfreezeReader(readerId: string): Promise<void>;
 }
 
 export interface DataKeyServiceOptions {
@@ -213,6 +267,8 @@ export class DataKeyService {
   private readonly twoPersonAbove: number;
   private readonly authorityWebauthn: WebAuthnPolicy | undefined;
   private readonly lastLimitAlert = new Map<string, number>();
+  private auditHead: string | null | undefined;
+  private auditQueue: Promise<unknown> = Promise.resolve();
 
   constructor(opts: DataKeyServiceOptions) {
     this.store = opts.store;
@@ -230,10 +286,10 @@ export class DataKeyService {
 
   /** Seal a value for storage. The app server can seal without being able to read anything back. */
   async seal(collection: string, recordId: string, plaintext: Uint8Array | string): Promise<SealedRecord> {
-    const { key, iv, ciphertext } = encryptRecord(collection, recordId, plaintext);
+    const { key, iv, ciphertext, padded } = encryptRecord(collection, recordId, plaintext);
     try {
       const { kekId, wrapped } = await this.keyring.wrap(key, wrapAad(collection, recordId));
-      return { v: 1, collection, recordId, kekId, wrappedKey: b64u.encode(wrapped), iv, ciphertext };
+      return { v: 1, collection, recordId, kekId, wrappedKey: b64u.encode(wrapped), iv, ciphertext, padded };
     } finally {
       key.fill(0);
     }
@@ -249,7 +305,7 @@ export class DataKeyService {
     const at = this.now();
     const req = signed?.request;
     const wellFormed = isWellFormedReadRequest(req);
-    const base: ReadAuditEvent = {
+    const base: AuditDraft = {
       traceId,
       at,
       readerId: wellFormed ? req.readerId : null,
@@ -261,7 +317,7 @@ export class DataKeyService {
       outcome: "refused",
     };
     const refuse = async (reason: ReadRejection): Promise<ReleaseResult> => {
-      await this.store.appendAudit({ ...base, reason });
+      await this.audit({ ...base, reason });
       return { ok: false, reason, traceId };
     };
     const alert = async (type: DataAlert["type"], mandateId?: string) => {
@@ -356,7 +412,7 @@ export class DataKeyService {
     } catch {
       return refuse("key_unavailable");
     }
-    await this.store.appendAudit({ ...base, outcome: "released" });
+    await this.audit({ ...base, outcome: "released" });
     if (m.emergency) await alert("break_glass_read", m.mandateId);
     try {
       if (m.readerBoxKey) {
@@ -366,6 +422,38 @@ export class DataKeyService {
     } finally {
       recordKey.fill(0);
     }
+  }
+
+  /**
+   * Chain and store one audit event. Serialized in this process so events
+   * link in order; run one key service instance per store (or give the
+   * store an atomic append-if-head-matches).
+   */
+  private audit(draft: AuditDraft): Promise<void> {
+    const run = this.auditQueue.then(async () => {
+      if (this.auditHead === undefined) this.auditHead = await this.store.lastAuditHash();
+      const event: ReadAuditEvent = { ...draft, prevHash: this.auditHead, hash: auditHash(this.auditHead, draft) };
+      await this.store.appendAudit(event);
+      this.auditHead = event.hash;
+    });
+    this.auditQueue = run.catch(() => {
+      this.auditHead = undefined; // re-read the head after a failed write
+    });
+    return run;
+  }
+
+  /** Revoke a mandate through the key service, so the revocation is on the audit chain. */
+  async revokeMandate(mandateId: string, by: string): Promise<void> {
+    const at = this.now();
+    await this.store.revokeMandate(mandateId, at);
+    await this.audit({ traceId: `tr_${randomBytes(12).toString("base64url")}`, at, readerId: null, keyId: null, mandateId, collection: null, recordId: null, purpose: null, outcome: "admin", action: "revoke_mandate", note: by });
+  }
+
+  /** Unfreeze a reader through the key service, so it's on the audit chain. Unfreezing directly in the database shows up in frozenByAudit(). */
+  async unfreezeReader(readerId: string, by: string): Promise<void> {
+    const at = this.now();
+    await this.store.unfreezeReader(readerId);
+    await this.audit({ traceId: `tr_${randomBytes(12).toString("base64url")}`, at, readerId, keyId: null, mandateId: null, collection: null, recordId: null, purpose: null, outcome: "admin", action: "unfreeze_reader", note: by });
   }
 
   /** The mandate's signer is a configured authority; a second, different authority cosigned when the mandate needs it. */
@@ -406,10 +494,6 @@ export class MemoryDataAccessStore implements DataAccessStore {
   addMandate(signed: SignedReadMandate) {
     this.mandates.set(signed.mandate.mandateId, { signed, revokedAt: null });
   }
-  revokeMandate(mandateId: string, at = new Date()) {
-    const m = this.mandates.get(mandateId);
-    if (m) m.revokedAt = at;
-  }
   plantDecoy(collection: string, recordId: string) {
     this.decoys.add(`${collection}\u0000${recordId}`);
   }
@@ -449,5 +533,15 @@ export class MemoryDataAccessStore implements DataAccessStore {
   }
   async appendAudit(event: ReadAuditEvent) {
     this.audit.push(event);
+  }
+  async lastAuditHash() {
+    return this.audit.at(-1)?.hash ?? null;
+  }
+  async revokeMandate(mandateId: string, at: Date = new Date()) {
+    const m = this.mandates.get(mandateId);
+    if (m) m.revokedAt = at;
+  }
+  async unfreezeReader(readerId: string) {
+    this.frozen.delete(readerId);
   }
 }

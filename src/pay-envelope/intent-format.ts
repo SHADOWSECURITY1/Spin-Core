@@ -24,6 +24,16 @@ export interface CustomerIntent {
    * (a mandate): that mandate's id. Covered by the signature.
    */
   mandateId?: string;
+  /**
+   * The merchant's order this approval is for. When set, the card number
+   * works only for that order. Covered by the signature.
+   */
+  orderRef?: string;
+}
+
+/** 1-128 printable ASCII characters. */
+export function isOrderRef(x: unknown): x is string {
+  return typeof x === "string" && /^[\x21-\x7e]{1,128}$/.test(x);
 }
 
 export const CHALLENGE_PREFIX = "spin/customer-intent/v1\n";
@@ -31,9 +41,11 @@ export const MIN_NONCE_LENGTH = 16;
 
 /** Fixed key order, so device and server hash identical bytes. */
 export function canonicalIntent(i: CustomerIntent): string {
-  const base = [i.v, i.payerId, i.merchantId, i.amount, i.currency, i.channel, i.expiresAt, i.nonce];
-  // Intents without a mandate keep their original bytes.
-  return JSON.stringify(i.mandateId === undefined ? base : [...base, i.mandateId]);
+  const base: unknown[] = [i.v, i.payerId, i.merchantId, i.amount, i.currency, i.channel, i.expiresAt, i.nonce];
+  // Intents without a mandate or order keep their original bytes.
+  if (i.mandateId === undefined && i.orderRef === undefined) return JSON.stringify(base);
+  if (i.orderRef === undefined) return JSON.stringify([...base, i.mandateId]);
+  return JSON.stringify([...base, i.mandateId ?? null, ["orderRef", i.orderRef]]);
 }
 
 /** Structural checks on attacker-controlled input. */
@@ -49,7 +61,8 @@ export function isWellFormedIntent(i: unknown): i is CustomerIntent {
     (x.channel === null || x.channel === "CNP" || x.channel === "CP") &&
     typeof x.expiresAt === "string" && !Number.isNaN(Date.parse(x.expiresAt)) &&
     typeof x.nonce === "string" && x.nonce.length >= MIN_NONCE_LENGTH && x.nonce.length <= 128 &&
-    (x.mandateId === undefined || (typeof x.mandateId === "string" && x.mandateId.length >= MIN_NONCE_LENGTH && x.mandateId.length <= 128))
+    (x.mandateId === undefined || (typeof x.mandateId === "string" && x.mandateId.length >= MIN_NONCE_LENGTH && x.mandateId.length <= 128)) &&
+    (x.orderRef === undefined || isOrderRef(x.orderRef))
   );
 }
 

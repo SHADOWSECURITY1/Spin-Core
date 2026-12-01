@@ -1,6 +1,9 @@
 # Binding a SPIN card number to one order
 
-Status: design, not built. Red-team pass 4, item 3.
+Status: option 1 is built for the Pay Envelope API in Spin-Core 0.17 (red-team
+pass 5): `orderRef` on create, in the customer's signed intent, and required on
+resolve. Not yet enforceable on card-network authorizations (Stripe Issuing),
+which don't reliably carry the merchant's order reference. Red-team pass 4, item 3.
 
 ## The attack
 
@@ -46,7 +49,8 @@ facilitator might pass.
 - Now: option 4 by default (the API already supports 10-second windows), and
   record during the Stripe Issuing pilot exactly what merchant and order data
   real authorizations carry, including through facilitators.
-- First merchant integrations: option 1.
+- First merchant integrations: option 1 (built: pass `orderRef` when creating the
+  envelope and when charging it).
 - Don't claim protection against checkout-page skimming until option 1 or 2 is
   live. Today's claim stands: a stolen SPIN number fails at every other
   merchant and amount.

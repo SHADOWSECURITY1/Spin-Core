@@ -17,6 +17,7 @@ import {
 export {
   canonicalIntent,
   isWellFormedIntent,
+  isOrderRef,
   minorUnitDigits,
   toMinorUnits,
   fromMinorUnits,
@@ -124,7 +125,9 @@ export type IntentRejection =
   /** The purchase is outside the mandate: merchant, amount, currency or channel. */
   | "mandate_mismatch"
   /** The purchase would exceed the mandate's 24-hour cap. */
-  | "mandate_limit";
+  | "mandate_limit"
+  /** All AI-agent purchases through this integrator would exceed its 24-hour cap. */
+  | "integrator_agent_limit";
 
 export class PayEnvelopeIntentError extends Error {
   constructor(
