@@ -212,7 +212,10 @@ need two approvers, emergency access lasts at most 4 hours and alerts on every
 read, and `activeHours` and limit alerts flag stolen logins. Since 0.17 (pass 5):
 the audit log is a hash chain (`verifyAuditChain`), revocations and unfreezes
 are logged, records are padded so their size doesn't leak, and
-`opaqueRecordId` keeps natural ids such as record numbers out of the database. `test/data-breach.test.ts` steals
+`opaqueRecordId` keeps natural ids such as record numbers out of the database. Since 0.19:
+device keys are hybrid (X25519 + ML-KEM-768), so a key delivery recorded today
+stays shut against a future quantum computer; X25519-only device keys are
+refused unless `allowClassicalDelivery` is set. `test/data-breach.test.ts` steals
 the database, then the app server, then a doctor's unlocked phone driven by
 an extraction agent: the first two read nothing, the third reads at most one
 hour's budget and stops at the first decoy. Limits and design:

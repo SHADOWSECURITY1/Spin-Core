@@ -31,6 +31,7 @@ import {
   dataKeyFingerprint,
   encryptRecord,
   sealKeyForReader,
+  isPostQuantumBoxKey,
   isWellFormedReadMandate,
   isWellFormedReadRequest,
   isWellFormedSealedRecord,
@@ -225,6 +226,13 @@ export interface DataKeyServiceOptions {
    * that are themselves servers you trust with plaintext.
    */
   requireDeviceDelivery?: boolean;
+  /**
+   * Deliver record keys to devices whose box key is X25519 only (enrolled
+   * before 0.19). Default false: such a delivery, recorded today, could be
+   * opened by a future quantum computer, so those mandates are refused until
+   * the device enrolls a hybrid key (`newBoxKeyPair`).
+   */
+  allowClassicalDelivery?: boolean;
   /** Readers whose hourly limit is above this must sign with a device-bound key (no synced passkeys). Default 20. */
   deviceBoundAbovePerHour?: number;
   /** Mandates whose hourly limit is above this need a second authority. Default 50. */
@@ -263,6 +271,7 @@ export class DataKeyService {
   private readonly maxAge: number;
   private readonly onAlert: DataKeyServiceOptions["onAlert"];
   private readonly requireDelivery: boolean;
+  private readonly allowClassicalDelivery: boolean;
   private readonly deviceBoundAbove: number;
   private readonly twoPersonAbove: number;
   private readonly authorityWebauthn: WebAuthnPolicy | undefined;
@@ -279,6 +288,7 @@ export class DataKeyService {
     this.maxAge = opts.maxRequestAgeMs ?? 120_000;
     this.onAlert = opts.onAlert;
     this.requireDelivery = opts.requireDeviceDelivery ?? true;
+    this.allowClassicalDelivery = opts.allowClassicalDelivery ?? false;
     this.deviceBoundAbove = opts.deviceBoundAbovePerHour ?? 20;
     this.twoPersonAbove = opts.twoPersonAbovePerHour ?? 50;
     this.authorityWebauthn = opts.webauthn && { ...opts.webauthn, deviceBoundOnly: !opts.allowSyncedAuthorityPasskeys };
@@ -356,6 +366,8 @@ export class DataKeyService {
     if (m.validFrom !== undefined && Date.parse(m.validFrom) > at.getTime()) return refuse("mandate_invalid");
     // Record keys go to the reader's device, not to whoever relays the request.
     if (this.requireDelivery && !m.readerBoxKey) return refuse("mandate_invalid");
+    // No delivery that a recording plus a future quantum computer could open.
+    if (m.readerBoxKey && !this.allowClassicalDelivery && !isPostQuantumBoxKey(m.readerBoxKey)) return refuse("mandate_invalid");
     if (m.readerId !== req.readerId || m.readerKeyId !== req.keyId) return refuse("mandate_invalid");
     // The key that signed must be the very key the authority approved.
     if (m.readerKeyFingerprint !== dataKeyFingerprint(readerKey)) return refuse("mandate_invalid");
