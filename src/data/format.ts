@@ -11,6 +11,7 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import { hmac } from "@noble/hashes/hmac.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { x25519 } from "@noble/curves/ed25519.js";
+import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -172,10 +173,15 @@ export interface ReadMandate {
   /** ISO 8601. */
   expiresAt: string;
   /**
-   * The reader's device encryption key (X25519 public key, base64url).
-   * Record keys are released only encrypted to it, so they open on the
-   * reader's device and nowhere on the way: an app server relaying reads
-   * sees ciphertext. Required unless the key service is told otherwise.
+   * The reader's device encryption key, base64url. Record keys are released
+   * only encrypted to it, so they open on the reader's device and nowhere on
+   * the way: an app server relaying reads sees ciphertext. Required unless
+   * the key service is told otherwise.
+   *
+   * Since 0.19 this is a hybrid key (X25519 + ML-KEM-768, from
+   * `newBoxKeyPair`), so a delivery recorded today can't be opened by a
+   * future quantum computer. A bare X25519 key (43 characters) is refused
+   * unless the key service sets `allowClassicalDelivery`.
    */
   readerBoxKey?: string;
   /** Hours of the day (UTC, start inclusive, end exclusive) when reads are allowed, e.g. [13, 23]. Wraps past midnight if start > end. */
@@ -238,7 +244,7 @@ export function isWellFormedReadMandate(m: unknown): m is ReadMandate {
     isLimit(x.maxPerDay) &&
     (x.maxPerHour as number) <= (x.maxPerDay as number) &&
     isIsoDate(x.expiresAt) &&
-    (x.readerBoxKey === undefined || (typeof x.readerBoxKey === "string" && /^[A-Za-z0-9_-]{43}$/.test(x.readerBoxKey))) &&
+    (x.readerBoxKey === undefined || isBoxKey(x.readerBoxKey)) &&
     (x.activeHours === undefined || isHours(x.activeHours)) &&
     (x.emergency === undefined || x.emergency === true) &&
     (x.validFrom === undefined || isIsoDate(x.validFrom)) &&
@@ -252,8 +258,44 @@ function isHours(x: unknown): x is [number, number] {
 
 // ── Delivering a record key to the reader's device ───────────────────────────
 
-/** A reader device's encryption key pair (X25519). The private key never leaves the device. */
+const X_LEN = 32;
+const KEM_PUB_LEN = 1184;
+const KEM_SEC_LEN = 2400;
+const KEM_CT_LEN = 1088;
+const HYBRID_PUB_LEN = X_LEN + KEM_PUB_LEN;
+const HYBRID_SEC_LEN = X_LEN + KEM_SEC_LEN;
+const CLASSICAL_BOX_KEY = /^[A-Za-z0-9_-]{43}$/;
+const HYBRID_BOX_KEY = /^[A-Za-z0-9_-]{1622}$/;
+
+function isBoxKey(x: unknown): x is string {
+  return typeof x === "string" && (CLASSICAL_BOX_KEY.test(x) || HYBRID_BOX_KEY.test(x));
+}
+
+/** True if a reader's box key is the hybrid kind (X25519 + ML-KEM-768), which holds up against a future quantum computer. */
+export function isPostQuantumBoxKey(readerBoxKey: string): boolean {
+  return typeof readerBoxKey === "string" && HYBRID_BOX_KEY.test(readerBoxKey);
+}
+
+/**
+ * A reader device's encryption key pair. The private key never leaves the
+ * device. Hybrid: X25519 and ML-KEM-768 (FIPS 203) together, so opening a
+ * delivery means breaking both. publicKey is x25519(32) || ml-kem(1184);
+ * privateKey is x25519(32) || ml-kem(2400).
+ */
 export function newBoxKeyPair(): { publicKey: string; privateKey: Uint8Array } {
+  const x = x25519.keygen();
+  const k = ml_kem768.keygen();
+  const pub = new Uint8Array(HYBRID_PUB_LEN);
+  pub.set(x.publicKey, 0);
+  pub.set(k.publicKey, X_LEN);
+  const sec = new Uint8Array(HYBRID_SEC_LEN);
+  sec.set(x.secretKey, 0);
+  sec.set(k.secretKey, X_LEN);
+  return { publicKey: b64u.encode(pub), privateKey: sec };
+}
+
+/** The pre-0.19 key pair (X25519 only). Not safe against record-now, decrypt-later; kept for devices enrolled before 0.19. */
+export function newClassicalBoxKeyPair(): { publicKey: string; privateKey: Uint8Array } {
   const { secretKey, publicKey } = x25519.keygen();
   return { publicKey: b64u.encode(publicKey), privateKey: secretKey };
 }
@@ -269,16 +311,57 @@ function deliveryKey(shared: Uint8Array, ephPub: Uint8Array, readerPub: Uint8Arr
   return hkdf(sha256, shared, salt, enc.encode("spin/data-delivery/v1"), 32);
 }
 
+function hybridAad(collection: string, recordId: string, readerId: string): Uint8Array {
+  return enc.encode(JSON.stringify(["spin/data-delivery/v2", collection, recordId, readerId]));
+}
+
+/** Both shared secrets go in, and everything the sender sent and the reader's whole public key are bound, so neither half can be swapped out. */
+function hybridDeliveryKey(xShared: Uint8Array, kemShared: Uint8Array, ephPub: Uint8Array, kemCt: Uint8Array, readerPub: Uint8Array): Uint8Array {
+  const ikm = new Uint8Array(xShared.length + kemShared.length);
+  ikm.set(xShared, 0);
+  ikm.set(kemShared, xShared.length);
+  const bound = new Uint8Array(ephPub.length + kemCt.length + readerPub.length);
+  bound.set(ephPub, 0);
+  bound.set(kemCt, ephPub.length);
+  bound.set(readerPub, ephPub.length + kemCt.length);
+  const key = hkdf(sha256, ikm, sha256(bound), enc.encode("spin/data-delivery/v2/x25519-mlkem768"), 32);
+  ikm.fill(0);
+  return key;
+}
+
+function xShared(priv: Uint8Array, pub: Uint8Array): Uint8Array {
+  const s = x25519.getSharedSecret(priv, pub);
+  if (s.every((b) => b === 0)) throw new Error("invalid X25519 public key");
+  return s;
+}
+
 /**
- * Encrypt a record key to a reader's device key: ephemeral X25519, HKDF-SHA256,
- * AES-256-GCM, bound to the record and the reader. base64url of
- * ephemeralPublic(32) || iv(12) || ciphertext(48).
+ * Encrypt a record key to a reader's device key, bound to the record and the
+ * reader.
+ *
+ * Hybrid key (0.19): ephemeral X25519 and ML-KEM-768 encapsulation, both
+ * secrets through HKDF-SHA256, then AES-256-GCM. base64url of
+ * ephemeralPublic(32) || kemCiphertext(1088) || iv(12) || ciphertext(48).
+ *
+ * Classical key: ephemeral X25519 only; ephemeralPublic(32) || iv(12) || ciphertext(48).
  */
 export function sealKeyForReader(recordKey: Uint8Array, readerBoxKey: string, ctx: { collection: string; recordId: string; readerId: string }): string {
   const readerPub = b64u.decode(readerBoxKey);
   const eph = x25519.keygen();
-  const key = deliveryKey(x25519.getSharedSecret(eph.secretKey, readerPub), eph.publicKey, readerPub);
   const iv = randomBytes(12);
+  if (readerPub.length === HYBRID_PUB_LEN) {
+    const kem = ml_kem768.encapsulate(readerPub.subarray(X_LEN));
+    const key = hybridDeliveryKey(xShared(eph.secretKey, readerPub.subarray(0, X_LEN)), kem.sharedSecret, eph.publicKey, kem.cipherText, readerPub);
+    const ct = gcm(key, iv, hybridAad(ctx.collection, ctx.recordId, ctx.readerId)).encrypt(recordKey);
+    const out = new Uint8Array(X_LEN + KEM_CT_LEN + 12 + ct.length);
+    out.set(eph.publicKey, 0);
+    out.set(kem.cipherText, X_LEN);
+    out.set(iv, X_LEN + KEM_CT_LEN);
+    out.set(ct, X_LEN + KEM_CT_LEN + 12);
+    return b64u.encode(out);
+  }
+  if (readerPub.length !== X_LEN) throw new DataEnvelopeError("Reader box key has the wrong length");
+  const key = deliveryKey(xShared(eph.secretKey, readerPub), eph.publicKey, readerPub);
   const ct = gcm(key, iv, deliveryAad(ctx.collection, ctx.recordId, ctx.readerId)).encrypt(recordKey);
   const out = new Uint8Array(32 + 12 + ct.length);
   out.set(eph.publicKey, 0);
@@ -287,13 +370,33 @@ export function sealKeyForReader(recordKey: Uint8Array, readerBoxKey: string, ct
   return b64u.encode(out);
 }
 
-/** On the reader's device: recover the record key the key service sealed to it. Throws DataEnvelopeError if it wasn't for this device, record or reader. */
+/**
+ * On the reader's device: recover the record key the key service sealed to
+ * it. Throws DataEnvelopeError if it wasn't for this device, record or
+ * reader. A device with a hybrid key refuses a classical-only delivery: there
+ * is no downgrade path.
+ */
 export function openDeliveredKey(sealedKey: string, boxPrivateKey: Uint8Array, ctx: { collection: string; recordId: string; readerId: string }): Uint8Array {
   try {
     const raw = b64u.decode(sealedKey);
+    if (boxPrivateKey.length === HYBRID_SEC_LEN) {
+      if (raw.length !== X_LEN + KEM_CT_LEN + 12 + 48) throw new Error("not a hybrid delivery");
+      const xPriv = boxPrivateKey.subarray(0, X_LEN);
+      const kemSec = boxPrivateKey.subarray(X_LEN);
+      const ephPub = raw.subarray(0, X_LEN);
+      const kemCt = raw.subarray(X_LEN, X_LEN + KEM_CT_LEN);
+      const readerPub = new Uint8Array(HYBRID_PUB_LEN);
+      readerPub.set(x25519.getPublicKey(xPriv), 0);
+      // An ML-KEM secret key carries its public key: dk = dkPKE(1152) || ek(1184) || H(ek) || z.
+      readerPub.set(kemSec.subarray(1152, 1152 + KEM_PUB_LEN), X_LEN);
+      const key = hybridDeliveryKey(xShared(xPriv, ephPub), ml_kem768.decapsulate(kemCt, kemSec), ephPub, kemCt, readerPub);
+      const at = X_LEN + KEM_CT_LEN;
+      return gcm(key, raw.subarray(at, at + 12), hybridAad(ctx.collection, ctx.recordId, ctx.readerId)).decrypt(raw.subarray(at + 12));
+    }
+    if (boxPrivateKey.length !== X_LEN || raw.length !== 32 + 12 + 48) throw new Error("not a classical delivery");
     const ephPub = raw.subarray(0, 32);
     const readerPub = x25519.getPublicKey(boxPrivateKey);
-    const key = deliveryKey(x25519.getSharedSecret(boxPrivateKey, ephPub), ephPub, readerPub);
+    const key = deliveryKey(xShared(boxPrivateKey, ephPub), ephPub, readerPub);
     return gcm(key, raw.subarray(32, 44), deliveryAad(ctx.collection, ctx.recordId, ctx.readerId)).decrypt(raw.subarray(44));
   } catch (err) {
     throw new DataEnvelopeError("Delivered key did not open on this device", { cause: err });

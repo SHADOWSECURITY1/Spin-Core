@@ -28,7 +28,7 @@ database that handed readable rows to whoever reached it.
 | Same, for a reader with high limits | Readers above `deviceBoundAbovePerHour` (default 20 an hour) must use a non-syncing passkey or an app key. |
 | Phish one approver into granting a huge limit | Mandates above `twoPersonAbovePerHour` (default 50 an hour) need a second authority, who must be a different person. |
 | Emergency ("break glass") access that becomes a permanent back door | `emergency` mandates need two authorities, a `validFrom`, last at most 4 hours, and every read raises `break_glass_read`. |
-| A hacked app server quietly collecting what staff read | Record keys are released only sealed to the reader's device key (`readerBoxKey`, X25519), bound to the record and reader. The relay sees ciphertext. `requireDeviceDelivery: false` is for readers that are themselves trusted servers. |
+| A hacked app server quietly collecting what staff read | Record keys are released only sealed to the reader's device key (`readerBoxKey`), bound to the record and reader. The relay sees ciphertext. `requireDeviceDelivery: false` is for readers that are themselves trusted servers. |
 | Reads at 3 a.m. from a stolen login | Optional `activeHours`; outside them, refused and alerted. |
 | An extraction run working through the hourly limit | `limit_reached` alert, once per mandate per hour. |
 
@@ -40,6 +40,26 @@ database that handed readable rows to whoever reached it.
 | Same, quietly unfreezing a reader or un-revoking a mandate | Revocations and unfreezes go through the key service (`revokeMandate`, `unfreezeReader`) and are logged. `frozenByAudit()` lists readers the log says are frozen, to compare with the store. |
 | Ciphertext length reveals the record's size | Records are padded to 256-byte blocks before encryption (`padded: true`, its own label so the flag can't be flipped). Older records still open. |
 | Row ids are medical record numbers | `opaqueRecordId(secret, collection, naturalId)`: a stable HMAC id that reveals nothing without the secret. |
+
+## Record now, decrypt later (0.19)
+
+An attacker can record traffic today and wait for a quantum computer that breaks X25519. What that would and wouldn't open:
+
+| Stored or sent | Protected by | A future quantum computer |
+|---|---|---|
+| Records in the database | AES-256-GCM, a key per record | No practical attack. |
+| Record keys in the database | Wrapped by the keyring (AES-256, KMS or HSM) | No practical attack. |
+| Record keys delivered to a reader's device | Was X25519 alone. Now X25519 and ML-KEM-768 (FIPS 203) together | Was open to it. Now needs both broken. |
+| Signatures on mandates, requests and approvals (Ed25519, P-256) | Checked at the time, with freshness and single-use nonces | Can't forge the past. A live risk only once such a computer exists; signature schemes will need replacing before then. |
+
+Rules:
+
+- `newBoxKeyPair()` makes a hybrid key. Both shared secrets go through HKDF-SHA256, with the sender's ephemeral key, the ML-KEM ciphertext and the reader's whole public key bound in.
+- The key service refuses a mandate whose `readerBoxKey` is X25519 only. `allowClassicalDelivery: true` keeps devices enrolled before 0.19 working until they re-enroll; `newClassicalBoxKeyPair()` exists for that case.
+- A device holding a hybrid key refuses an X25519-only delivery, so a relay can't downgrade it.
+- A hybrid delivery is about 1.6 KB instead of 123 bytes.
+
+Out of scope here: the TLS connection itself, which the host and CDN decide.
 
 Not done: an alert on a reader's first reads from a new device. Limits, hours and decoys cover the extraction case; this would add earlier warning.
 
