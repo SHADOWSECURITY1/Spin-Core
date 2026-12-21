@@ -31,7 +31,10 @@ import {
   dataKeyFingerprint,
   encryptRecord,
   sealKeyForReader,
-  isPostQuantumBoxKey,
+  deliverySuiteOf,
+  recordSuiteOf,
+  wrapAadOf,
+  openRecord,
   isWellFormedReadMandate,
   isWellFormedReadRequest,
   isWellFormedSealedRecord,
@@ -43,6 +46,8 @@ import {
   type SealedRecord,
 } from "./format.js";
 import type { DataKeyring } from "./keyring.js";
+import { DEFAULT_CRYPTO_POLICY, assertValidPolicy, type CryptoPolicy, type DeliverySuite } from "../policy.js";
+import { advanceEpoch, effectiveEpoch, type EpochState, type EpochStore } from "../epoch.js";
 
 export type { IntentScheme, KeyProof, WebAuthnPolicy };
 
@@ -88,7 +93,11 @@ export type ReadRejection =
   | "outside_hours"
   /** A decoy was touched. Deliberately vague to the caller; the audit says more. */
   | "denied"
-  | "key_unavailable";
+  | "key_unavailable"
+  /** The reader's key, the record or the delivery uses an algorithm this key service's policy no longer accepts. */
+  | "algorithm_retired"
+  /** The mandate was signed for an earlier key epoch: the authority must sign again. */
+  | "epoch_revoked";
 
 export type ReleaseResult =
   /**
@@ -111,7 +120,7 @@ export interface ReadAuditEvent {
   /** "admin": a revocation or unfreeze, recorded so it can't be done quietly. */
   outcome: "released" | "refused" | "admin";
   reason?: ReadRejection;
-  action?: "revoke_mandate" | "unfreeze_reader";
+  action?: "revoke_mandate" | "unfreeze_reader" | "advance_epoch";
   /** Who did an admin action, and why. */
   note?: string;
   /** The previous event's hash (null for the first event). */
@@ -233,6 +242,16 @@ export interface DataKeyServiceOptions {
    * the device enrolls a hybrid key (`newBoxKeyPair`).
    */
   allowClassicalDelivery?: boolean;
+  /**
+   * Which algorithms are accepted (see ../policy.ts). Default
+   * DEFAULT_CRYPTO_POLICY. To retire one, pass `retire(...)` of it: reader
+   * and authority keys, records and deliveries that use it are refused.
+   */
+  policy?: CryptoPolicy;
+  /** Where the key epoch is kept. Without it the epoch is the floor (or 0) and can't be advanced. */
+  epochs?: EpochStore;
+  /** The lowest epoch to honor, from configuration, so a restored or edited database can't bring voided mandates back. */
+  epochFloor?: EpochState;
   /** Readers whose hourly limit is above this must sign with a device-bound key (no synced passkeys). Default 20. */
   deviceBoundAbovePerHour?: number;
   /** Mandates whose hourly limit is above this need a second authority. Default 50. */
@@ -271,7 +290,10 @@ export class DataKeyService {
   private readonly maxAge: number;
   private readonly onAlert: DataKeyServiceOptions["onAlert"];
   private readonly requireDelivery: boolean;
-  private readonly allowClassicalDelivery: boolean;
+  private readonly policy: CryptoPolicy;
+  private readonly deliverySuites: readonly DeliverySuite[];
+  private readonly epochs: EpochStore | undefined;
+  private readonly epochFloor: EpochState | undefined;
   private readonly deviceBoundAbove: number;
   private readonly twoPersonAbove: number;
   private readonly authorityWebauthn: WebAuthnPolicy | undefined;
@@ -288,7 +310,10 @@ export class DataKeyService {
     this.maxAge = opts.maxRequestAgeMs ?? 120_000;
     this.onAlert = opts.onAlert;
     this.requireDelivery = opts.requireDeviceDelivery ?? true;
-    this.allowClassicalDelivery = opts.allowClassicalDelivery ?? false;
+    this.policy = assertValidPolicy(opts.policy ?? DEFAULT_CRYPTO_POLICY);
+    this.deliverySuites = opts.allowClassicalDelivery ? [...this.policy.deliverySuites, "x25519"] : this.policy.deliverySuites;
+    this.epochs = opts.epochs;
+    this.epochFloor = opts.epochFloor;
     this.deviceBoundAbove = opts.deviceBoundAbovePerHour ?? 20;
     this.twoPersonAbove = opts.twoPersonAbovePerHour ?? 50;
     this.authorityWebauthn = opts.webauthn && { ...opts.webauthn, deviceBoundOnly: !opts.allowSyncedAuthorityPasskeys };
@@ -296,12 +321,75 @@ export class DataKeyService {
 
   /** Seal a value for storage. The app server can seal without being able to read anything back. */
   async seal(collection: string, recordId: string, plaintext: Uint8Array | string): Promise<SealedRecord> {
-    const { key, iv, ciphertext, padded } = encryptRecord(collection, recordId, plaintext);
+    const { key, iv, ciphertext, padded, suite } = encryptRecord(collection, recordId, plaintext, this.policy.sealWith);
     try {
-      const { kekId, wrapped } = await this.keyring.wrap(key, wrapAad(collection, recordId));
-      return { v: 1, collection, recordId, kekId, wrappedKey: b64u.encode(wrapped), iv, ciphertext, padded };
+      const { kekId, wrapped } = await this.keyring.wrap(key, wrapAad(collection, recordId, suite));
+      return { v: 1, collection, recordId, kekId, wrappedKey: b64u.encode(wrapped), iv, ciphertext, padded, suite };
     } finally {
       key.fill(0);
+    }
+  }
+
+  /** The policy in force, for logs and for clients deciding what to enroll. */
+  get cryptoPolicy(): CryptoPolicy {
+    return this.policy;
+  }
+
+  /** The key epoch in force. Authorities put `epoch` in the mandates they sign. */
+  currentEpoch(): Promise<EpochState> {
+    return effectiveEpoch(this.epochs, this.epochFloor);
+  }
+
+  /**
+   * Emergency control: void every read mandate signed for an earlier epoch,
+   * at once. Use it when authority or reader devices may be compromised and
+   * you can't say which. Authorities then sign mandates again for the new
+   * epoch. Logged in the audit chain. Afterwards, set `epochFloor` in
+   * configuration to the returned value.
+   */
+  async advanceEpoch(by: string, reason: string): Promise<EpochState> {
+    if (!this.epochs) throw new Error("No epoch store is configured");
+    const at = this.now();
+    const next = await advanceEpoch(this.epochs, await this.currentEpoch(), by, reason, at);
+    if (!next) throw new Error("The epoch was advanced by someone else at the same time; check the current epoch");
+    await this.audit({ traceId: `tr_${randomBytes(12).toString("base64url")}`, at, readerId: null, keyId: null, mandateId: null, collection: null, recordId: null, purpose: null, outcome: "admin", action: "advance_epoch", note: `epoch ${next.epoch} by ${by}: ${reason}` });
+    return next;
+  }
+
+  /**
+   * Wrap a record's key again under the keyring's current wrapping key,
+   * leaving the record's ciphertext alone. For rotating the wrapping key
+   * (see dataKeyringSet). No key or plaintext leaves the key service.
+   */
+  async rewrap(record: SealedRecord): Promise<SealedRecord> {
+    if (!isWellFormedSealedRecord(record)) throw new Error("Not a sealed record");
+    const key = await this.keyring.unwrap(record.kekId, b64u.decode(record.wrappedKey), wrapAadOf(record));
+    try {
+      // Records from before 0.20 gain their suite label here, bound into the new wrapping.
+      const suite = recordSuiteOf(record);
+      const { kekId, wrapped } = await this.keyring.wrap(key, wrapAad(record.collection, record.recordId, suite));
+      return { ...record, kekId, wrappedKey: b64u.encode(wrapped), suite };
+    } finally {
+      key.fill(0);
+    }
+  }
+
+  /**
+   * Encrypt a record again from scratch: new record key, the policy's
+   * current suite. For moving off an algorithm that is being retired. The
+   * plaintext exists only inside the key service for the moment it takes;
+   * what comes back is sealed.
+   */
+  async reseal(record: SealedRecord): Promise<SealedRecord> {
+    if (!isWellFormedSealedRecord(record)) throw new Error("Not a sealed record");
+    const key = await this.keyring.unwrap(record.kekId, b64u.decode(record.wrappedKey), wrapAadOf(record));
+    let plain: Uint8Array | undefined;
+    try {
+      plain = openRecord(record, key);
+      return await this.seal(record.collection, record.recordId, plain);
+    } finally {
+      key.fill(0);
+      plain?.fill(0);
     }
   }
 
@@ -343,6 +431,9 @@ export class DataKeyService {
     // 1. The reader's own device signed this exact request.
     const readerKey = await this.store.findReaderKey(req.readerId, req.keyId);
     if (!readerKey || readerKey.revokedAt || readerKey.ownerId !== req.readerId) return refuse("signature_invalid");
+    // Algorithms first: a retired signature scheme or record suite is refused whatever else is true.
+    if (!this.policy.signatures.includes(readerKey.scheme)) return refuse("algorithm_retired");
+    if (!this.policy.recordSuites.includes(recordSuiteOf(record))) return refuse("algorithm_retired");
     if (!verifyKeySignature(asPayerKey(readerKey), readRequestChallenge(req), signed, this.webauthn)) {
       return refuse("signature_invalid");
     }
@@ -366,8 +457,10 @@ export class DataKeyService {
     if (m.validFrom !== undefined && Date.parse(m.validFrom) > at.getTime()) return refuse("mandate_invalid");
     // Record keys go to the reader's device, not to whoever relays the request.
     if (this.requireDelivery && !m.readerBoxKey) return refuse("mandate_invalid");
-    // No delivery that a recording plus a future quantum computer could open.
-    if (m.readerBoxKey && !this.allowClassicalDelivery && !isPostQuantumBoxKey(m.readerBoxKey)) return refuse("mandate_invalid");
+    // No delivery that a recording plus a future quantum computer could open, nor any other retired kind.
+    if (m.readerBoxKey && !this.deliverySuites.includes(deliverySuiteOf(m.readerBoxKey))) return refuse("algorithm_retired");
+    // Signed for an earlier key epoch: void since the epoch was advanced.
+    if ((m.epoch ?? 0) < (await this.currentEpoch()).epoch) return refuse("epoch_revoked");
     if (m.readerId !== req.readerId || m.readerKeyId !== req.keyId) return refuse("mandate_invalid");
     // The key that signed must be the very key the authority approved.
     if (m.readerKeyFingerprint !== dataKeyFingerprint(readerKey)) return refuse("mandate_invalid");
@@ -420,7 +513,7 @@ export class DataKeyService {
     // 8. Unwrap. Fails closed.
     let recordKey: Uint8Array;
     try {
-      recordKey = await this.keyring.unwrap(record.kekId, b64u.decode(record.wrappedKey), wrapAad(record.collection, record.recordId));
+      recordKey = await this.keyring.unwrap(record.kekId, b64u.decode(record.wrappedKey), wrapAadOf(record));
     } catch {
       return refuse("key_unavailable");
     }
@@ -472,13 +565,13 @@ export class DataKeyService {
   private approvalValid(sm: SignedReadMandate): boolean {
     const m = sm.mandate;
     const first = this.authorities.get(sm.keyId);
-    if (!first || !verifySignedReadMandate(sm, first, this.authorityWebauthn)) return false;
+    if (!first || !this.policy.signatures.includes(first.scheme) || !verifySignedReadMandate(sm, first, this.authorityWebauthn)) return false;
     const needsTwo = m.emergency === true || m.maxPerHour > this.twoPersonAbove;
     if (!needsTwo) return true;
     const c = sm.cosign;
     if (!c || c.keyId === sm.keyId) return false;
     const second = this.authorities.get(c.keyId);
-    if (!second || second.ownerId === first.ownerId) return false;
+    if (!second || second.ownerId === first.ownerId || !this.policy.signatures.includes(second.scheme)) return false;
     return verifySignedReadMandate({ ...c, mandate: m, keyId: c.keyId }, second, this.authorityWebauthn);
   }
 }

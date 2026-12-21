@@ -109,7 +109,7 @@ test("the key service refuses mandates with an X25519-only device key unless tol
   const w = world();
   const row = await w.service.seal("patients", "p1", "Alice: asthma");
   const refused = await w.service.release(w.ask(nurse, w.grant(nurse, old.publicKey), row), row);
-  assert.deepEqual([refused.ok, !refused.ok && refused.reason], [false, "mandate_invalid"]);
+  assert.deepEqual([refused.ok, !refused.ok && refused.reason], [false, "algorithm_retired"]);
   const ok = await w.service.release(w.ask(nurse, w.grant(nurse, nurse.box.publicKey), row), row);
   assert.equal(openOnDevice(nurse, row, ok), "Alice: asthma");
 

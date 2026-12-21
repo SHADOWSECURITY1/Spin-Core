@@ -159,6 +159,34 @@ stay in the server process and KMS. Configure with `SPIN_BASE_URL`,
            "SPIN_AWS_KMS_KEY_ID": "arn:aws:kms:..." } } } }
 ```
 
+## Crypto agility and key epochs (0.20)
+
+Two controls for when an algorithm or a set of keys can no longer be trusted.
+Design and limits: [docs/design/agility-and-epochs.md](docs/design/agility-and-epochs.md).
+
+```ts
+import { DEFAULT_CRYPTO_POLICY, retire, MemoryEpochStore, parseEpochFloor } from "@spin/core";
+
+// Retire an algorithm everywhere, by configuration.
+const policy = retire(DEFAULT_CRYPTO_POLICY, "no-p256-2027-01", { signatures: ["ecdsa-p256"] });
+
+const service = new PayEnvelopeService({
+  store, keyring, payerKeys, mandates,
+  policy,
+  epochs,                                              // your EpochStore (append-only table)
+  epochFloor: parseEpochFloor(process.env.SPIN_EPOCH_FLOOR) ?? undefined,
+});
+
+// Emergency: void every live card number and agent mandate issued before now.
+const next = await service.advanceEpoch("cto", "card-number key may be exposed");
+```
+
+`DataKeyService` takes the same `policy`, `epochs` and `epochFloor`; there an
+advance voids read mandates signed for an earlier epoch. Sealed records name
+their cipher (`suite`), `reseal()` moves a record to the current one and
+`rewrap()` moves its key to a new wrapping key. `epochStoreConformance` in
+`@spin/core/testing` checks an EpochStore.
+
 ## Agent hardening (0.18, red-team pass 6)
 
 - **Agent keys:** `SpinAgent` (and `spin-mcp`) checks `GET /key` and refuses

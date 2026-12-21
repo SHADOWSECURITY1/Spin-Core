@@ -79,6 +79,7 @@ test("the padding flag can't be flipped, and records sealed before padding still
   const key = randomBytes(32), iv = randomBytes(12);
   const old: SealedRecord = { ...row, padded: undefined, iv: b64u.encode(iv), ciphertext: b64u.encode(gcm(key, iv, recordAad("patients", "p1")).encrypt(new TextEncoder().encode("old chart"))) };
   delete (old as { padded?: true }).padded;
+  delete old.suite; // records from before 0.20 don't name their suite
   assert.equal(openRecordText(old, key), "old chart");
 });
 

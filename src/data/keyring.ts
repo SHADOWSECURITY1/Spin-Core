@@ -106,3 +106,27 @@ export function remoteDataKeyring(opts: {
     },
   };
 }
+
+/**
+ * Several keyrings as one, for rotating the wrapping key: new record keys are
+ * wrapped by `current`; unwrapping tries `current`, then each of `previous`.
+ * Move records over with DataKeyService.rewrap(), then drop the old keyring.
+ * The record itself is not re-encrypted, only its key is wrapped again.
+ */
+export function dataKeyringSet(current: DataKeyring, ...previous: DataKeyring[]): DataKeyring {
+  return {
+    description: [current, ...previous].map((k) => k.description).join("+"),
+    wrap: (recordKey, aad) => current.wrap(recordKey, aad),
+    async unwrap(kekId, wrapped, aad) {
+      let last: unknown;
+      for (const k of [current, ...previous]) {
+        try {
+          return await k.unwrap(kekId, wrapped, aad);
+        } catch (err) {
+          last = err;
+        }
+      }
+      throw new DataKeyringError("No keyring in the set could unwrap this record key", { cause: last });
+    },
+  };
+}

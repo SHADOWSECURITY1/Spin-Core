@@ -16,7 +16,9 @@ export type PayEnvelopeDeclineReason =
   | "INVALID_PRESENTATION"
   | "ALREADY_EXPIRED"
   /** Burned: an earlier attempt at its own merchant had the wrong amount, currency or channel. */
-  | "PREVIOUSLY_DECLINED";
+  | "PREVIOUSLY_DECLINED"
+  /** Created before the key epoch was advanced (an emergency control): void. */
+  | "REVOKED";
 
 export interface PayEnvelopeRecord<UserId = string, KeyId = string> {
   id: string;
