@@ -5,3 +5,5 @@
  * registry and key providers move here in later versions.
  */
 export * from "./pay-envelope/index.js";
+export * from "./policy.js";
+export * from "./epoch.js";

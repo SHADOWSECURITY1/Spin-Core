@@ -127,7 +127,9 @@ export type IntentRejection =
   /** The purchase would exceed the mandate's 24-hour cap. */
   | "mandate_limit"
   /** All AI-agent purchases through this integrator would exceed its 24-hour cap. */
-  | "integrator_agent_limit";
+  | "integrator_agent_limit"
+  /** The device key's signature scheme is no longer accepted by this server's policy. */
+  | "algorithm_retired";
 
 export class PayEnvelopeIntentError extends Error {
   constructor(
@@ -379,6 +381,12 @@ export function verifySignedMandate(sm: SignedMandate, key: PayerKey, webauthn?:
 export interface StoredMandate {
   signed: SignedMandate;
   revokedAt: Date | null;
+  /**
+   * When the server stored it. Once the key epoch has been advanced,
+   * mandates stored before that moment (or with no time) are refused.
+   * Optional for stores that predate 0.20.
+   */
+  storedAt?: Date | null;
 }
 
 /**
@@ -402,7 +410,7 @@ export class MemoryMandateStore implements MandateStore {
   constructor(private readonly clock: () => Date = () => new Date()) {}
 
   add(signed: SignedMandate): void {
-    this.mandates.set(`${signed.mandate.payerId}\u0000${signed.mandate.nonce}`, { signed, revokedAt: null });
+    this.mandates.set(`${signed.mandate.payerId}\u0000${signed.mandate.nonce}`, { signed, revokedAt: null, storedAt: this.clock() });
   }
 
   revoke(payerId: string, mandateId: string, at = new Date()): void {
@@ -412,7 +420,7 @@ export class MemoryMandateStore implements MandateStore {
 
   async findMandate(payerId: string, mandateId: string) {
     const m = this.mandates.get(`${payerId}\u0000${mandateId}`);
-    return m ? { signed: m.signed, revokedAt: m.revokedAt } : null;
+    return m ? { signed: m.signed, revokedAt: m.revokedAt, storedAt: m.storedAt ?? null } : null;
   }
 
   // Check and record with no await in between: atomic.

@@ -12,6 +12,8 @@ import { hmac } from "@noble/hashes/hmac.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { x25519 } from "@noble/curves/ed25519.js";
 import { ml_kem768 } from "@noble/post-quantum/ml-kem.js";
+import { xchacha20poly1305 } from "@noble/ciphers/chacha.js";
+import type { DeliverySuite, RecordSuite } from "../policy.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -56,6 +58,19 @@ export interface SealedRecord {
    * Set on everything sealed since 0.17; absent on older records.
    */
   padded?: true;
+  /**
+   * How the record is encrypted. Written on everything sealed since 0.20 and
+   * bound into the wrapped record key, so relabeling a record makes its key
+   * fail to unwrap. Absent on older records: see `recordSuiteOf`.
+   */
+  suite?: RecordSuite;
+}
+
+const SUITES: readonly RecordSuite[] = ["aes256gcm-pad256", "xchacha20poly1305-pad256", "aes256gcm"];
+
+/** The suite a record was sealed with: the one it names, or for records from before 0.20, the one its shape implies. */
+export function recordSuiteOf(record: Pick<SealedRecord, "suite" | "padded">): RecordSuite {
+  return record.suite ?? (record.padded === true ? "aes256gcm-pad256" : "aes256gcm");
 }
 
 /** Records are padded to a multiple of this many bytes. */
@@ -88,9 +103,22 @@ function unpad(data: Uint8Array): Uint8Array {
   return data.slice(4, 4 + n);
 }
 
-/** Additional data bound into a record key's wrapping: the key unwraps only for this record. */
-export function wrapAad(collection: string, recordId: string): Uint8Array {
-  return enc.encode(JSON.stringify(["spin/data-key/v1", collection, recordId]));
+/**
+ * Additional data bound into a record key's wrapping: the key unwraps only
+ * for this record, and (when the record names its suite) only under that
+ * suite.
+ */
+export function wrapAad(collection: string, recordId: string, suite?: RecordSuite): Uint8Array {
+  return enc.encode(JSON.stringify(suite === undefined ? ["spin/data-key/v1", collection, recordId] : ["spin/data-key/v2", suite, collection, recordId]));
+}
+
+/** wrapAad for a stored record. */
+export function wrapAadOf(record: Pick<SealedRecord, "collection" | "recordId" | "suite">): Uint8Array {
+  return wrapAad(record.collection, record.recordId, record.suite);
+}
+
+function xchachaAad(collection: string, recordId: string): Uint8Array {
+  return enc.encode(JSON.stringify(["spin/data-record/v3", "xchacha20poly1305-pad256", collection, recordId]));
 }
 
 export function isWellFormedSealedRecord(r: unknown): r is SealedRecord {
@@ -104,17 +132,25 @@ export function isWellFormedSealedRecord(r: unknown): r is SealedRecord {
     typeof x.wrappedKey === "string" &&
     typeof x.iv === "string" &&
     typeof x.ciphertext === "string" &&
-    (x.padded === undefined || x.padded === true)
+    (x.padded === undefined || x.padded === true) &&
+    (x.suite === undefined || (SUITES.includes(x.suite as RecordSuite) && (x.suite === "aes256gcm") === (x.padded !== true)))
   );
 }
 
 /** Encrypt `plaintext` under a fresh record key. Returns the parts; wrapping the key is the keyring's job. */
-export function encryptRecord(collection: string, recordId: string, plaintext: Uint8Array | string) {
+export function encryptRecord(collection: string, recordId: string, plaintext: Uint8Array | string, suite: RecordSuite = "aes256gcm-pad256") {
+  if (suite === "aes256gcm") throw new DataEnvelopeError("New records are always padded: aes256gcm is for opening old records only");
   const key = randomBytes(32);
-  const iv = randomBytes(12);
   const data = pad(typeof plaintext === "string" ? enc.encode(plaintext) : plaintext);
+  if (suite === "xchacha20poly1305-pad256") {
+    const iv = randomBytes(24);
+    const ciphertext = xchacha20poly1305(key, iv, xchachaAad(collection, recordId)).encrypt(data);
+    return { key, iv: b64u.encode(iv), ciphertext: b64u.encode(ciphertext), padded: true as const, suite };
+  }
+  if (suite !== "aes256gcm-pad256") throw new DataEnvelopeError("Unknown record suite");
+  const iv = randomBytes(12);
   const ciphertext = gcm(key, iv, recordAad(collection, recordId, true)).encrypt(data);
-  return { key, iv: b64u.encode(iv), ciphertext: b64u.encode(ciphertext), padded: true as const };
+  return { key, iv: b64u.encode(iv), ciphertext: b64u.encode(ciphertext), padded: true as const, suite };
 }
 
 export class DataEnvelopeError extends Error {
@@ -133,6 +169,9 @@ export function openRecord(record: SealedRecord, recordKey: Uint8Array | string)
   if (!isWellFormedSealedRecord(record)) throw new DataEnvelopeError("Not a sealed record");
   try {
     const key = typeof recordKey === "string" ? b64u.decode(recordKey) : recordKey;
+    if (recordSuiteOf(record) === "xchacha20poly1305-pad256") {
+      return unpad(xchacha20poly1305(key, b64u.decode(record.iv), xchachaAad(record.collection, record.recordId)).decrypt(b64u.decode(record.ciphertext)));
+    }
     const padded = record.padded === true;
     const out = gcm(key, b64u.decode(record.iv), recordAad(record.collection, record.recordId, padded)).decrypt(b64u.decode(record.ciphertext));
     return padded ? unpad(out) : out;
@@ -193,6 +232,12 @@ export interface ReadMandate {
   emergency?: boolean;
   /** ISO 8601. Reads before this are refused. Required for emergency mandates. */
   validFrom?: string;
+  /**
+   * The key epoch this mandate was signed for (see ../epoch.ts). When the
+   * key service's epoch is advanced after a suspected breach, mandates for
+   * an earlier epoch stop working and the authority signs again. Absent = 0.
+   */
+  epoch?: number;
 }
 
 /** Longest an emergency mandate may last. */
@@ -209,6 +254,7 @@ export function canonicalReadMandate(m: ReadMandate): string {
   if (m.activeHours !== undefined) ext.push(["activeHours", m.activeHours]);
   if (m.emergency !== undefined) ext.push(["emergency", m.emergency]);
   if (m.validFrom !== undefined) ext.push(["validFrom", m.validFrom]);
+  if (m.epoch !== undefined) ext.push(["epoch", m.epoch]);
   return JSON.stringify(ext.length ? [...base, ext] : base);
 }
 
@@ -248,6 +294,7 @@ export function isWellFormedReadMandate(m: unknown): m is ReadMandate {
     (x.activeHours === undefined || isHours(x.activeHours)) &&
     (x.emergency === undefined || x.emergency === true) &&
     (x.validFrom === undefined || isIsoDate(x.validFrom)) &&
+    (x.epoch === undefined || (Number.isInteger(x.epoch) && (x.epoch as number) >= 0 && (x.epoch as number) <= 999_999_999)) &&
     (x.emergency !== true || (x.validFrom !== undefined && Date.parse(x.expiresAt as string) - Date.parse(x.validFrom as string) <= EMERGENCY_MAX_MS))
   );
 }
@@ -269,6 +316,11 @@ const HYBRID_BOX_KEY = /^[A-Za-z0-9_-]{1622}$/;
 
 function isBoxKey(x: unknown): x is string {
   return typeof x === "string" && (CLASSICAL_BOX_KEY.test(x) || HYBRID_BOX_KEY.test(x));
+}
+
+/** Which delivery suite a reader's box key calls for. */
+export function deliverySuiteOf(readerBoxKey: string): DeliverySuite {
+  return isPostQuantumBoxKey(readerBoxKey) ? "x25519-mlkem768" : "x25519";
 }
 
 /** True if a reader's box key is the hybrid kind (X25519 + ML-KEM-768), which holds up against a future quantum computer. */

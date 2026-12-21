@@ -13,6 +13,7 @@
  *   for (const c of payEnvelopeStoreConformance({ makeStore, ids })) test(c.name, c.run);
  */
 import assert from "node:assert/strict";
+import type { EpochStore } from "../epoch.js";
 import { randomBytes } from "node:crypto";
 import type { PayEnvelopeStore } from "../pay-envelope/store.js";
 import type { NewPayEnvelope } from "../pay-envelope/types.js";
@@ -322,6 +323,17 @@ export function mandateStoreConformance(opts: {
   const dayAgo = () => new Date(Date.now() - 86_400_000);
   return [
     {
+      name: "mandates: report when they were stored (so advancing the key epoch can void older ones)",
+      run: async () => {
+        const store = await opts.makeStore();
+        const before = Date.now() - 2_000;
+        await opts.addMandate(store, signed("alice", "mandate-storedat-0001"));
+        const at = (await store.findMandate("alice", "mandate-storedat-0001"))?.storedAt;
+        assert.ok(at instanceof Date, "findMandate must return storedAt");
+        assert.ok(at.getTime() >= before && at.getTime() <= Date.now() + 2_000);
+      },
+    },
+    {
       name: "mandates: stored exactly, found by payer and id, and only there",
       run: async () => {
         const store = await opts.makeStore();
@@ -360,6 +372,51 @@ export function mandateStoreConformance(opts: {
         const store = await opts.makeStore();
         const results = await Promise.all(Array.from({ length: 20 }, () => store.reserveMandateSpend("m-race", 1_000, dayAgo(), 5_000)));
         assert.equal(results.filter(Boolean).length, 5);
+      },
+    },
+  ];
+}
+
+/**
+ * Conformance for an EpochStore (see ../epoch.ts): the epoch only moves
+ * forward, one step at a time, and two advances racing for the same step
+ * can't both win.
+ */
+export function epochStoreConformance(opts: { makeStore: () => Promise<EpochStore> | EpochStore }): ConformanceCase[] {
+  const step = (epoch: number, by = "ops") => ({ epoch, since: new Date(Date.now() + epoch), by, reason: `step ${epoch}` });
+  return [
+    {
+      name: "epochs: empty at first, then the latest advance",
+      run: async () => {
+        const store = await opts.makeStore();
+        assert.equal(await store.current(), null);
+        const one = step(1);
+        assert.equal(await store.advance(one), true);
+        const now = await store.current();
+        assert.equal(now?.epoch, 1);
+        assert.equal(now?.since.getTime(), one.since.getTime());
+      },
+    },
+    {
+      name: "epochs: can't skip a step, repeat one or go back",
+      run: async () => {
+        const store = await opts.makeStore();
+        assert.equal(await store.advance(step(2)), false);
+        assert.equal(await store.advance(step(1)), true);
+        assert.equal(await store.advance(step(1)), false);
+        assert.equal(await store.advance(step(3)), false);
+        assert.equal(await store.advance(step(2)), true);
+        assert.equal(await store.advance(step(1)), false);
+        assert.equal((await store.current())?.epoch, 2);
+      },
+    },
+    {
+      name: "epochs: of ten advances racing for the same step, exactly one wins",
+      run: async () => {
+        const store = await opts.makeStore();
+        const results = await Promise.all(Array.from({ length: 10 }, (_, i) => store.advance(step(1, `racer-${i}`))));
+        assert.equal(results.filter(Boolean).length, 1);
+        assert.equal((await store.current())?.epoch, 1);
       },
     },
   ];

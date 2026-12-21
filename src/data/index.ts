@@ -17,3 +17,5 @@
 export * from "./format.js";
 export * from "./keyring.js";
 export * from "./service.js";
+export * from "../policy.js";
+export * from "../epoch.js";

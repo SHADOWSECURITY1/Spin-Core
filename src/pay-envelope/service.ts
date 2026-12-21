@@ -10,6 +10,8 @@ import {
 } from "./secrets.js";
 import type { PayEnvelopeStore } from "./store.js";
 import { softwarePanKeyring, type PanKeyring } from "./keyring.js";
+import { DEFAULT_CRYPTO_POLICY, assertValidPolicy, type CryptoPolicy } from "../policy.js";
+import { advanceEpoch, effectiveEpoch, type EpochState, type EpochStore } from "../epoch.js";
 import {
   PayEnvelopeIntentError,
   isWellFormedIntent,
@@ -89,6 +91,16 @@ export interface PayEnvelopeServiceOptions<UserId, KeyId> {
    * payee (the browser draws it, so a compromised page can't fake it).
    */
   payeeName?: (merchantId: string) => Promise<string | null> | string | null;
+  /**
+   * Which signature schemes are accepted from customer and agent devices
+   * (see ../policy.ts). Default DEFAULT_CRYPTO_POLICY. To retire a scheme,
+   * pass `retire(...)` of it: approvals and mandates signed with it are refused.
+   */
+  policy?: CryptoPolicy;
+  /** Where the key epoch is kept (see ../epoch.ts). Without it the epoch is the floor (or 0) and can't be advanced. */
+  epochs?: EpochStore;
+  /** The lowest epoch to honor, from configuration, so a restored or edited database can't bring voided card numbers and mandates back. */
+  epochFloor?: EpochState;
   bin6?: string;
   /** Prefix for card numbers made by test keys (default DEFAULT_TEST_BIN). */
   testBin6?: string;
@@ -118,6 +130,9 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
   private readonly mandates: MandateStore | undefined;
   private readonly agentCap: number | undefined;
   private readonly payeeName: PayEnvelopeServiceOptions<UserId, KeyId>["payeeName"];
+  private readonly policy: CryptoPolicy;
+  private readonly epochs: EpochStore | undefined;
+  private readonly epochFloor: EpochState | undefined;
   private readonly bin6: string;
   private readonly testBin6: string;
   private readonly defaultTtlSeconds: number;
@@ -135,6 +150,9 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
     this.webauthn = opts.webauthn;
     this.mandates = opts.mandates;
     this.payeeName = opts.payeeName;
+    this.policy = assertValidPolicy(opts.policy ?? DEFAULT_CRYPTO_POLICY);
+    this.epochs = opts.epochs;
+    this.epochFloor = opts.epochFloor;
     this.bin6 = opts.bin6 ?? DEFAULT_BIN;
     if (!/^\d{6}$/.test(this.bin6)) throw new Error("bin6 must be 6 digits");
     this.testBin6 = opts.testBin6 ?? DEFAULT_TEST_BIN;
@@ -147,6 +165,30 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
     this.now = opts.now ?? (() => new Date());
     this.onEventError =
       opts.onEventError ?? ((err) => console.error("[pay-envelope] event error:", err));
+  }
+
+  /** The policy in force, for logs and for clients deciding what kind of key to enroll. */
+  get cryptoPolicy(): CryptoPolicy {
+    return this.policy;
+  }
+
+  /** The key epoch in force. */
+  currentEpoch(): Promise<EpochState> {
+    return effectiveEpoch(this.epochs, this.epochFloor);
+  }
+
+  /**
+   * Emergency control: void, at once, every card number created before now
+   * and every agent mandate stored before now. Use it when keys or the
+   * server may be compromised and you can't say what was taken. Customers
+   * approve again on their devices. Afterwards, set `epochFloor` in
+   * configuration to the returned value.
+   */
+  async advanceEpoch(by: string, reason: string): Promise<EpochState> {
+    if (!this.epochs) throw new Error("No epoch store is configured");
+    const next = await advanceEpoch(this.epochs, await this.currentEpoch(), by, reason, this.now());
+    if (!next) throw new Error("The epoch was advanced by someone else at the same time; check the current epoch");
+    return next;
   }
 
   /**
@@ -340,6 +382,15 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
       return { decision: "DECLINE", reasonCode: "UNKNOWN_PRESENTATION", auditRef };
     }
 
+    // Created before the key epoch was advanced: void, whoever presents it.
+    const epoch = await this.currentEpoch();
+    if (envelope.createdAt.getTime() < epoch.since.getTime()) {
+      if (await this.store.markExpired(envelope.id, now)) {
+        this.emit(envelope.id, envelope, "expired", { reason: "EPOCH_ADVANCED", epoch: epoch.epoch });
+      }
+      return { decision: "DECLINE", reasonCode: "REVOKED", auditRef };
+    }
+
     const plan = planResolution(envelope, txnContext, now);
     if (plan.action === "decline") {
       if (plan.write === "expire") {
@@ -428,6 +479,9 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
     const intent = si.intent;
     const key = await this.payerKeys.findKey(intent.payerId, si.keyId);
     const payeeName = (await this.payeeName?.(intent.merchantId)) ?? undefined;
+    if (key && !key.revokedAt && !this.policy.signatures.includes(key.scheme)) {
+      throw new PayEnvelopeIntentError("algorithm_retired", "This device's kind of key is no longer accepted. Enroll the device again.");
+    }
     if (!key || key.revokedAt || !verifySignedIntent(si, key, this.webauthn, { payeeName })) {
       throw new PayEnvelopeIntentError("intent_invalid", "The customer's signature is not valid for an enrolled device.");
     }
@@ -488,6 +542,12 @@ export class PayEnvelopeService<UserId = string, KeyId = string> {
     // device revokes what it granted.
     const signer = await this.payerKeys!.findKey(intent.payerId, stored.signed.keyId);
     if (!signer || signer.revokedAt || !verifySignedMandate(stored.signed, signer, this.webauthn)) throw invalid;
+    if (!this.policy.signatures.includes(signer.scheme)) {
+      throw new PayEnvelopeIntentError("algorithm_retired", "The mandate was signed with a kind of key that is no longer accepted. Approve it again.");
+    }
+    // Stored before the key epoch was advanced: void until the customer approves again.
+    const epoch = await this.currentEpoch();
+    if (epoch.epoch > 0 && (!stored.storedAt || stored.storedAt.getTime() < epoch.since.getTime())) throw invalid;
     const violation = checkPurchaseAgainstMandate(intent, stored.signed.mandate, now);
     if (violation === "mandate_expired") throw invalid;
     if (violation) {

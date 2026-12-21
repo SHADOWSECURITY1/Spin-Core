@@ -34,12 +34,13 @@ export function signReceipt(
 /**
  * Returns the claims if the signature is valid, the header is the HS256 one
  * this module issues (no "alg: none" or algorithm switching), and the receipt
- * has not expired. Otherwise returns null.
+ * has not expired (nor, with `notBefore`, been issued before that moment).
+ * Otherwise returns null.
  */
 export function verifyReceipt(
   secret: string,
   token: string,
-  opts: { now?: Date } = {},
+  opts: { now?: Date; notBefore?: Date } = {},
 ): ReceiptClaims | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
@@ -61,5 +62,7 @@ export function verifyReceipt(
   if (typeof iat !== "number" || typeof exp !== "number") return null;
   const now = Math.floor((opts.now ?? new Date()).getTime() / 1000);
   if (now >= exp) return null;
+  // Issued before the key epoch was advanced (pass the epoch's `since`): void.
+  if (opts.notBefore && iat * 1000 < Math.floor(opts.notBefore.getTime() / 1000) * 1000) return null;
   return claims as ReceiptClaims;
 }
