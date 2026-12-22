@@ -249,6 +249,18 @@ an extraction agent: the first two read nothing, the third reads at most one
 hour's budget and stops at the first decoy. Limits and design:
 `docs/design/data-envelope.md`.
 
+### On a reader's device or in a browser (`@spin/core/data/reader`, 0.21)
+
+`@spin/core/data` includes the key service, which needs Node. A reader's app,
+an authority's phone or a web dashboard imports `@spin/core/data/reader`
+instead: the same record format, read requests, read limits and key delivery,
+with no Node dependency. A packaging check fails the build if anything it
+loads imports a `node:` module.
+
+```ts
+import { newBoxKeyPair, newReadRequest, readRequestChallenge, openDeliveredKey, openRecordText } from "@spin/core/data/reader";
+```
+
 ## Approval kit (`@spin/core/approval`)
 
 The customer's side of an approval, for browsers and React Native (no Node

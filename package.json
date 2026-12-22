@@ -1,6 +1,6 @@
 {
   "name": "@spin/core",
-  "version": "0.20.0",
+  "version": "0.21.0",
   "description": "Shared SPIN security core: the Pay Envelope, and SPIN Vault's zero-knowledge file and post-quantum messaging crypto.",
   "private": true,
   "license": "BUSL-1.1",
@@ -36,6 +36,12 @@
       "import": "./dist/data/index.js",
       "default": "./dist/data/index.js"
     },
+    "./data/reader": {
+      "types": "./dist/data/reader.d.ts",
+      "react-native": "./dist/data/reader.js",
+      "import": "./dist/data/reader.js",
+      "default": "./dist/data/reader.js"
+    },
     "./testing": {
       "types": "./dist/testing/index.d.ts",
       "import": "./dist/testing/index.js",
@@ -47,7 +53,8 @@
     "dist",
     "src",
     "vault",
-    "approval"
+    "approval",
+    "data"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

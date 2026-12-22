@@ -1,0 +1,6 @@
+{
+  "//": "Fallback for bundlers without package.json \"exports\" support (React Native Metro < 0.82 by default): lets `@spin/core/data/reader` resolve.",
+  "main": "../../dist/data/reader.js",
+  "types": "../../dist/data/reader.d.ts",
+  "sideEffects": false
+}
